@@ -2,6 +2,12 @@
 
 I built `@kruschdev/pascal-plugin-catalog` as a standalone Pascal Editor Plugin API v1 package that bridges my `solidcraft-glb-forge` parametric B-rep CAD catalog (`606+` verified real-world manufacturer SKUs across `9` trades and `108` brands, plus `92` parametric B-rep recipes) directly into 3D Pascal building scenes.
 
+## Walkthrough Video (Recorded Live in Pascal Editor)
+
+![Live Pascal Editor Walkthrough: SolidCraft GLB Forge & SKU Catalog Plugin on Aymeric House with 606+ Real-World Manufacturer B-Rep SKUs, Live Size & Brand Swapping, + Real SKU Registration, Site-Built Raw Material Explosion, and Consolidated CSI Procurement BOM](https://github.com/kruschdev/pascal-plugin-catalog/releases/download/v0.1.0/aymeric-house-glb-forge-demo.gif)
+
+**[Watch Full 720p HD Narrated Walkthrough Video Recorded in Pascal Editor (`v0.1.0` Release Asset, 2m 18s)](https://github.com/kruschdev/pascal-plugin-catalog/releases/download/v0.1.0/aymeric-house-glb-forge-demo.mp4)**
+
 ## Features
 
 - **606+ Real-World Manufacturer SKUs across 9 Trades**: Windows & Doors (`207` SKUs across `24` B-rep families, including a complete 3-part garage door system: insulated carriage garage doors with interior steel tracks & torsion springs, belt-drive smart garage door openers with T-rail/J-arm/dual LEDs/overhead tracks, and UL 325 side photoelectric safety reversing sensors mounted 6" AFF on both jambs), Lumber, Decking & Outdoor (`110`), Lighting, Ceiling Fans & EV Chargers (`90`), Surfaces, Roofing, Siding, Masonry & Insulation (`80`, cross-linked 1:1 via `pascalSkuId` to `@kruschdev/pascal-plugin-surfaces`), Kitchen & Bath Fixtures, Cabinets & Appliances (`75`), plus Plumbing, Electrical, HVAC & Structural (`44`).
