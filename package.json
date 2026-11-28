@@ -1,0 +1,80 @@
+{
+  "name": "@kruschdev/pascal-plugin-catalog",
+  "version": "0.1.0",
+  "description": "Real-World Manufacturer & Home Depot 3D B-Rep SKU Catalog plugin for Pascal Editor: 606+ verified GLB building products across 9 trades and 108 brands with configurable assetBaseUrl/CDN/forge bridge, faceted search, live SKU swapping, and CSI-coded procurement BOMs.",
+  "author": "Kevin Ruschman <kruschdev@users.noreply.github.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kruschdev/pascal-plugin-catalog.git"
+  },
+  "homepage": "https://github.com/kruschdev/pascal-plugin-catalog",
+  "bugs": {
+    "url": "https://github.com/kruschdev/pascal-plugin-catalog/issues"
+  },
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./render": "./src/render.ts",
+    "./catalog": "./src/catalog/index.ts",
+    "./agent-tools": "./src/agent-tools.ts",
+    "./agent-operations": "./src/agent-operations.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "!src/__tests__",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "sync:manifest": "bun scripts/sync-sku-manifest.ts",
+    "build": "NODE_ENV=production bun scripts/build-dist.ts",
+    "check-types": "tsc --noEmit",
+    "test": "bun test src",
+    "check:render": "bun scripts/check-render-entry.ts",
+    "check": "bun run check-types && bun test && bun run check:render && bun run build"
+  },
+  "peerDependencies": {
+    "@pascal-app/core": ">=1.0.0 <2",
+    "@pascal-app/editor": ">=1.0.0 <2",
+    "@pascal-app/viewer": ">=1.0.0 <2",
+    "react": "^18 || ^19",
+    "three": ">=0.185 <1",
+    "zod": "^4",
+    "zustand": "^5"
+  },
+  "devDependencies": {
+    "@pascal-app/core": "1.1.6",
+    "@pascal-app/editor": "1.1.6",
+    "@pascal-app/viewer": "1.1.6",
+    "@types/blob-stream": "^0.1.33",
+    "@types/bun": "^1.3.5",
+    "@types/node": "^22.19.12",
+    "@types/pdfkit": "^0.17.7",
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@types/three": "^0.187.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.6.7",
+    "zustand": "^5.1.0"
+  },
+  "keywords": [
+    "pascal",
+    "pascal-plugin",
+    "catalog",
+    "sku",
+    "glb",
+    "brep",
+    "solidcraft",
+    "bim",
+    "aeco",
+    "bom",
+    "3d"
+  ]
+}

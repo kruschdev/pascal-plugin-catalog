@@ -1,0 +1,348 @@
+/**
+ * Consolidated Multi-Trade Real-SKU Procurement BOM & Formula-Safe CSV Export.
+ * Strictly framework-free pure TypeScript.
+ */
+
+import { getRecipeById } from './forge-client'
+import { getSkuByCode } from './search'
+import { computeSiteBuiltMaterials, getRecipeBuildMode } from './site-built-materials'
+import { CATALOG_TRADES, type CatalogSceneNodeLike, type CatalogTrade } from './types'
+
+const VALID_TRADE_SET = new Set<string>(CATALOG_TRADES)
+
+export interface CatalogBomLine {
+  readonly sku: string
+  readonly manufacturer: string
+  readonly series: string
+  readonly name: string
+  readonly trade: CatalogTrade
+  readonly csiDivision: string
+  readonly retailCategory: string
+  readonly nominalCallout: string
+  readonly unitOfMeasure: string
+  readonly quantity: number
+  readonly unitPriceUsd: number
+  readonly extendedUsd: number
+  readonly nodeIds: readonly string[]
+  readonly rooms: readonly string[]
+}
+
+export interface CatalogBomOptions {
+  readonly markupPct?: number
+  readonly salesTaxPct?: number
+}
+
+export interface CatalogBomResult {
+  readonly itemCount: number
+  readonly uniqueSkuCount: number
+  readonly lines: readonly CatalogBomLine[]
+  readonly subtotalByTrade: Readonly<Record<string, number>>
+  readonly subtotalByCsi: Readonly<Record<string, number>>
+  readonly materialSubtotalUsd: number
+  readonly markupPct: number
+  readonly markupUsd: number
+  readonly salesTaxPct: number
+  readonly salesTaxUsd: number
+  readonly grandTotalUsd: number
+  readonly unknownNodeIds: readonly string[]
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100
+}
+
+/**
+ * Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `|`, tab, CR, LF,
+ * including after leading whitespace) before RFC-4180 CSV quoting.
+ */
+function csvCell(value: string | number): string {
+  const raw = String(value ?? '')
+  const safe = /^[\s]*[=+\-@\t\r\n|]/.test(raw) ? `'${raw}` : raw
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`
+  }
+  return safe
+}
+
+/**
+ * Aggregate all placed `catalog:sku-item` nodes in a Pascal scene into a priced procurement BOM.
+ */
+export function buildCatalogBom(
+  nodes: Readonly<Record<string, CatalogSceneNodeLike>>,
+  options: CatalogBomOptions = {},
+): CatalogBomResult {
+  const markupPct = Number.isFinite(options.markupPct) ? Math.max(0, options.markupPct ?? 0) : 0
+  const salesTaxPct = Number.isFinite(options.salesTaxPct) ? Math.max(0, options.salesTaxPct ?? 0) : 0
+
+  const buckets = new Map<
+    string,
+    {
+      sku: string
+      manufacturer: string
+      series: string
+      name: string
+      trade: CatalogTrade
+      csiDivision: string
+      retailCategory: string
+      nominalCallout: string
+      unitOfMeasure: string
+      quantity: number
+      unitPriceUsd: number
+      nodeIds: string[]
+      rooms: Set<string>
+    }
+  >()
+
+  const unknownNodeIds: string[] = []
+  let itemCount = 0
+
+  const addBucket = (entry: {
+    sku: string
+    manufacturer: string
+    series: string
+    name: string
+    trade: CatalogTrade
+    csiDivision: string
+    retailCategory: string
+    nominalCallout: string
+    unitOfMeasure: string
+    quantity: number
+    unitPriceUsd: number
+    nodeId: string
+    roomName?: string
+  }) => {
+    if (!Number.isFinite(entry.quantity) || entry.quantity <= 0) return
+    const roundedPrice = round2(Number.isFinite(entry.unitPriceUsd) && entry.unitPriceUsd >= 0 ? entry.unitPriceUsd : 0)
+    const normalizedTrade: CatalogTrade = VALID_TRADE_SET.has(entry.trade) ? entry.trade : 'structural'
+    itemCount += entry.quantity
+    const key = [
+      entry.sku.toUpperCase(),
+      roundedPrice.toFixed(2),
+      entry.manufacturer.toLowerCase(),
+      entry.unitOfMeasure.toLowerCase(),
+    ].join('::')
+    const existing = buckets.get(key)
+    if (existing) {
+      existing.quantity += entry.quantity
+      if (!existing.nodeIds.includes(entry.nodeId)) existing.nodeIds.push(entry.nodeId)
+      if (entry.roomName) existing.rooms.add(entry.roomName)
+    } else {
+      const rooms = new Set<string>()
+      if (entry.roomName) rooms.add(entry.roomName)
+      buckets.set(key, {
+        sku: entry.sku,
+        manufacturer: entry.manufacturer,
+        series: entry.series,
+        name: entry.name,
+        trade: normalizedTrade,
+        csiDivision: entry.csiDivision,
+        retailCategory: entry.retailCategory,
+        nominalCallout: entry.nominalCallout,
+        unitOfMeasure: entry.unitOfMeasure,
+        quantity: entry.quantity,
+        unitPriceUsd: roundedPrice,
+        nodeIds: [entry.nodeId],
+        rooms,
+      })
+    }
+  }
+
+  for (const node of Object.values(nodes)) {
+    if (node.type !== 'catalog:sku-item') continue
+    if (typeof node.quantity === 'number' && Number.isFinite(node.quantity) && node.quantity === 0) {
+      continue
+    }
+    const skuCode = String(node.sku ?? '').trim()
+    if (!skuCode) {
+      unknownNodeIds.push(node.id)
+      continue
+    }
+    const customRecipe = node.customRecipeId ? getRecipeById(node.customRecipeId) : undefined
+    const isExplicitSiteBuilt =
+      Boolean(customRecipe) &&
+      (node.customBuildMode === 'site-built' || getRecipeBuildMode(customRecipe!.id) === 'site-built')
+    const rec = isExplicitSiteBuilt ? undefined : getSkuByCode(skuCode)
+    if (!rec && !customRecipe) {
+      unknownNodeIds.push(node.id)
+      continue
+    }
+    const qty =
+      typeof node.quantity === 'number' && Number.isFinite(node.quantity) && node.quantity > 0
+        ? Math.max(1, Math.round(node.quantity))
+        : 1
+
+    // Site-built assemblies automatically explode into real purchasable raw material lines
+    if (isExplicitSiteBuilt && customRecipe) {
+      const mergedParams: Record<string, number> = { ...customRecipe.defaultParams }
+      if (node.customParams && typeof node.customParams === 'object') {
+        for (const [k, v] of Object.entries(node.customParams)) {
+          if (typeof v === 'number' && Number.isFinite(v)) mergedParams[k] = v
+        }
+      }
+      const takeoff = computeSiteBuiltMaterials(customRecipe.id, mergedParams, qty)
+      if (takeoff.lines.length === 0) {
+        unknownNodeIds.push(node.id)
+        continue
+      }
+      for (const mat of takeoff.lines) {
+        addBucket({
+          sku: mat.sku,
+          manufacturer: mat.manufacturer,
+          series: mat.series,
+          name: mat.name,
+          trade: mat.trade,
+          csiDivision: mat.csiDivision,
+          retailCategory: mat.retailCategory,
+          nominalCallout: mat.nominalCallout,
+          unitOfMeasure: mat.unitOfMeasure,
+          quantity: mat.quantity,
+          unitPriceUsd: mat.unitPriceUsd,
+          nodeId: node.id,
+          roomName: node.roomName,
+        })
+      }
+      continue
+    }
+
+    const baseUnitPrice = rec ? rec.estUnitPriceUsd : 0
+    const unitPrice =
+      typeof node.unitPriceOverrideUsd === 'number' && Number.isFinite(node.unitPriceOverrideUsd) && node.unitPriceOverrideUsd >= 0
+        ? node.unitPriceOverrideUsd
+        : baseUnitPrice
+
+    const resolvedTradeRaw = rec ? rec.trade : (node.customTrade ?? customRecipe!.trade)
+    const resolvedTrade: CatalogTrade = VALID_TRADE_SET.has(resolvedTradeRaw) ? resolvedTradeRaw : customRecipe?.trade ?? 'structural'
+
+    addBucket({
+      sku: rec ? rec.sku : skuCode,
+      manufacturer: rec ? rec.manufacturer : (node.customManufacturer?.trim() || 'Pro Supply SKU'),
+      series: rec ? rec.series : (node.customRetailChannel?.trim() || customRecipe!.id),
+      name: rec ? rec.name : (node.name?.trim() || customRecipe!.defaultName),
+      trade: resolvedTrade,
+      csiDivision: rec ? rec.csiDivision : (node.customCsiDivision?.trim() || '00 00 00'),
+      retailCategory: rec
+        ? rec.retailCategory
+        : `${node.customRetailChannel?.trim() || 'Supply House'} > ${customRecipe!.category}`,
+      nominalCallout: rec
+        ? rec.nominalCallout
+        : Array.isArray(node.customDimensionsMm)
+          ? `${node.customDimensionsMm.join('×')} mm`
+          : customRecipe!.id,
+      unitOfMeasure: rec ? rec.unitOfMeasure : (node.customUnitOfMeasure?.trim() || 'ea'),
+      quantity: qty,
+      unitPriceUsd: unitPrice,
+      nodeId: node.id,
+      roomName: node.roomName,
+    })
+  }
+
+  const lines: CatalogBomLine[] = [...buckets.values()]
+    .map((b) => ({
+      sku: b.sku,
+      manufacturer: b.manufacturer,
+      series: b.series,
+      name: b.name,
+      trade: b.trade,
+      csiDivision: b.csiDivision,
+      retailCategory: b.retailCategory,
+      nominalCallout: b.nominalCallout,
+      unitOfMeasure: b.unitOfMeasure,
+      quantity: b.quantity,
+      unitPriceUsd: round2(b.unitPriceUsd),
+      extendedUsd: round2(b.quantity * b.unitPriceUsd),
+      nodeIds: b.nodeIds,
+      rooms: [...b.rooms].sort(),
+    }))
+    .sort((a, b) => a.csiDivision.localeCompare(b.csiDivision) || a.sku.localeCompare(b.sku))
+
+  const subtotalByTradeMap: Record<string, number> = Object.create(null)
+  const subtotalByCsiMap: Record<string, number> = Object.create(null)
+  let materialSubtotalUsd = 0
+
+  for (const line of lines) {
+    materialSubtotalUsd += line.extendedUsd
+    subtotalByTradeMap[line.trade] = round2((subtotalByTradeMap[line.trade] ?? 0) + line.extendedUsd)
+    const csiMatch = /^(\d{2})/.exec(line.csiDivision.trim())
+    const csiDiv = csiMatch ? csiMatch[1]! : '00'
+    subtotalByCsiMap[csiDiv] = round2((subtotalByCsiMap[csiDiv] ?? 0) + line.extendedUsd)
+  }
+
+  const subtotalByTrade: Record<string, number> = { ...subtotalByTradeMap }
+  const subtotalByCsi: Record<string, number> = { ...subtotalByCsiMap }
+
+  materialSubtotalUsd = round2(materialSubtotalUsd)
+  const markupUsd = round2(materialSubtotalUsd * (markupPct / 100))
+  const taxable = round2(materialSubtotalUsd + markupUsd)
+  const salesTaxUsd = round2(taxable * (salesTaxPct / 100))
+  const grandTotalUsd = round2(taxable + salesTaxUsd)
+  const uniqueSkuCount = new Set(lines.map((l) => l.sku.toUpperCase())).size
+
+  return {
+    itemCount,
+    uniqueSkuCount,
+    lines,
+    subtotalByTrade,
+    subtotalByCsi,
+    materialSubtotalUsd,
+    markupPct,
+    markupUsd,
+    salesTaxPct,
+    salesTaxUsd,
+    grandTotalUsd,
+    unknownNodeIds,
+  }
+}
+
+/**
+ * Format a `CatalogBomResult` into a formula-injection-safe RFC-4180 CSV spreadsheet.
+ */
+export function formatCatalogBomCsv(bom: CatalogBomResult): string {
+  const rows: string[] = [
+    [
+      'SKU',
+      'Manufacturer',
+      'Series',
+      'Description',
+      'Trade',
+      'CSI Division',
+      'Department',
+      'Nominal Callout',
+      'Qty',
+      'UoM',
+      'Unit USD',
+      'Extended USD',
+      'Rooms',
+    ].join(','),
+  ]
+
+  for (const line of bom.lines) {
+    rows.push(
+      [
+        csvCell(line.sku),
+        csvCell(line.manufacturer),
+        csvCell(line.series),
+        csvCell(line.name),
+        csvCell(line.trade),
+        csvCell(line.csiDivision),
+        csvCell(line.retailCategory),
+        csvCell(line.nominalCallout),
+        csvCell(line.quantity),
+        csvCell(line.unitOfMeasure),
+        csvCell(line.unitPriceUsd.toFixed(2)),
+        csvCell(line.extendedUsd.toFixed(2)),
+        csvCell(line.rooms.join('; ')),
+      ].join(','),
+    )
+  }
+
+  rows.push(['', '', '', 'Material Subtotal', '', '', '', '', bom.itemCount, '', '', bom.materialSubtotalUsd.toFixed(2), ''].join(','))
+  if (bom.markupPct > 0) {
+    rows.push(['', '', '', `Markup (${bom.markupPct}%)`, '', '', '', '', '', '', '', bom.markupUsd.toFixed(2), ''].join(','))
+  }
+  if (bom.salesTaxPct > 0) {
+    rows.push(['', '', '', `Sales Tax (${bom.salesTaxPct}%)`, '', '', '', '', '', '', '', bom.salesTaxUsd.toFixed(2), ''].join(','))
+  }
+  rows.push(['', '', '', 'Grand Total', '', '', '', '', '', '', '', bom.grandTotalUsd.toFixed(2), ''].join(','))
+
+  return `${rows.join('\n')}\n`
+}
