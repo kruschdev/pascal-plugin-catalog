@@ -31,8 +31,8 @@ const SCENE: SceneNodes = {
 const CTX = { activeLevelId: 'level_1' } as AgentContext
 
 describe('Real-World Multi-Supplier SKU Grounding & Site-Built Material Takeoffs', () => {
-  test('ships all 92 parametric CAD recipes split cleanly into 76 manufactured and 16 site-built', () => {
-    expect(BUILTIN_RECIPE_ITEMS.length).toBe(92)
+  test('ships all 101 parametric CAD recipes split cleanly into 85 manufactured and 16 site-built', () => {
+    expect(BUILTIN_RECIPE_ITEMS.length).toBe(101)
     const trades = new Set(BUILTIN_RECIPE_ITEMS.map((r) => r.trade))
     for (const t of CATALOG_TRADES) {
       expect(trades.has(t)).toBe(true)
@@ -40,7 +40,7 @@ describe('Real-World Multi-Supplier SKU Grounding & Site-Built Material Takeoffs
 
     const manufactured = searchRecipes({ buildMode: 'manufactured' })
     const siteBuilt = searchRecipes({ buildMode: 'site-built' })
-    expect(manufactured.length).toBe(76)
+    expect(manufactured.length).toBe(85)
     expect(siteBuilt.length).toBe(16)
     expect(SITE_BUILT_RECIPE_IDS.size).toBe(16)
 

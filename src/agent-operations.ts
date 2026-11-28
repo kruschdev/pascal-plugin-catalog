@@ -428,6 +428,7 @@ export const catalogAgentOperations = {
         manufacturer: rec.manufacturer,
         csiDivision: rec.csiDivision,
         trade: rec.trade,
+        recipeId: rec.recipeId,
         ...(rec.pascalSkuId ? { pascalSkuId: rec.pascalSkuId } : {}),
       },
       name,
@@ -494,6 +495,7 @@ export const catalogAgentOperations = {
         manufacturer: rec.manufacturer,
         csiDivision: rec.csiDivision,
         trade: rec.trade,
+        recipeId: rec.recipeId,
         ...(rec.pascalSkuId ? { pascalSkuId: rec.pascalSkuId } : {}),
       },
     }
