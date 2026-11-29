@@ -15,6 +15,7 @@ import {
   buildCatalogBom,
   computeSiteBuiltMaterials,
   estimateRecipeBoundsMm,
+  findDoorwayClearanceConflict,
   formatCatalogBomCsv,
   getCatalogFacets,
   getRecipeById,
@@ -23,6 +24,8 @@ import {
   isSafeAssetBaseUrl,
   isSafeHttpUrl,
   registerRuntimeSku,
+  resolveDefaultMountElevationM,
+  resolveLevelCeilingHeightM,
   resolveSkuBoundsMeters,
   resolveSkuModelUrl,
   sanitizeAssetBaseUrl,
@@ -356,6 +359,7 @@ export const catalogAgentOperations = {
       dimensionsMeters: readonly [number, number, number]
       modelUrl: string
       estUnitPriceUsd: number
+      doorwayWarning?: string
     }
     changes: CatalogOpChanges
   } => {
@@ -369,7 +373,11 @@ export const catalogAgentOperations = {
     }
 
     const id = deterministicId('catsku', nodes)
-    let position: [number, number, number] = [0, 0, 0]
+    const boundsMeters = resolveSkuBoundsMeters(rec)
+    const rawNodes = nodes as unknown as Readonly<Record<string, Record<string, unknown>>>
+    const ceilingHeightM = resolveLevelCeilingHeightM(rawNodes, levelId)
+    const defaultMountY = resolveDefaultMountElevationM(rec.recipeId, boundsMeters[1], ceilingHeightM)
+    let position: [number, number, number] = [0, defaultMountY, 0]
     if (input.position !== undefined) {
       if (
         !Array.isArray(input.position) ||
@@ -380,6 +388,15 @@ export const catalogAgentOperations = {
       }
       position = [input.position[0], input.position[1], input.position[2]]
     }
+    const doorwayConflict = findDoorwayClearanceConflict(
+      rawNodes,
+      levelId,
+      position[0],
+      position[2],
+      boundsMeters[0],
+      boundsMeters[2],
+      position[1],
+    )
     let rotation = 0
     if (input.rotation !== undefined) {
       if (typeof input.rotation !== 'number' || !Number.isFinite(input.rotation)) {
@@ -449,9 +466,14 @@ export const catalogAgentOperations = {
         sku: rec.sku,
         manufacturer: rec.manufacturer,
         name,
-        dimensionsMeters: resolveSkuBoundsMeters(rec),
+        dimensionsMeters: boundsMeters,
         modelUrl: resolveSkuModelUrl(rec, { assetBaseUrl: assetBaseUrlOverride }),
         estUnitPriceUsd: unitPriceOverrideUsd ?? rec.estUnitPriceUsd,
+        ...(doorwayConflict
+          ? {
+              doorwayWarning: `Placed within ${doorwayConflict.distanceM}m of "${doorwayConflict.doorName}" doorway swing.`,
+            }
+          : {}),
       },
       changes: {
         create: [{ node: node as unknown as AnyNode, parentId: levelId }],

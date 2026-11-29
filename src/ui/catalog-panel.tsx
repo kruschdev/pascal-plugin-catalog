@@ -24,12 +24,16 @@ import {
   type CatalogTrade,
   checkForgeBridgeHealth,
   computeSiteBuiltMaterials,
+  findDoorwayClearanceConflict,
   forgeCustomItemOnBridge,
   getCatalogFacets,
   getRecipeById,
   isSafeAssetBaseUrl,
   isSafeHttpUrl,
   registerRealWorldSkuOnBridge,
+  resolveDefaultMountElevationM,
+  resolveLevelCeilingHeightM,
+  resolveSkuBoundsMeters,
   searchRecipes,
   searchSkus,
   TRADE_COLORS,
@@ -212,15 +216,43 @@ export default function CatalogHostPanel() {
   const assetUrlValid = isSafeAssetBaseUrl(assetBaseUrl)
   const bridgeUrlValid = isSafeHttpUrl(forgeBridgeUrl)
 
-  const computePlacementCoords = (liveNodes: Readonly<Record<string, AnyNode>>): [number, number, number] => {
+  const computePlacementCoords = (
+    liveNodes: Readonly<Record<string, AnyNode>>,
+    levelId?: string | null,
+    recipeId?: string,
+    boundsMeters?: readonly [number, number, number],
+  ): [number, number, number] => {
     const parsedX = placeX.trim() !== '' ? Number(placeX) : Number.NaN
     const parsedZ = placeZ.trim() !== '' ? Number(placeZ) : Number.NaN
+    const ceilingH = resolveLevelCeilingHeightM(liveNodes as Record<string, Record<string, unknown>>, levelId)
+    const mountY = resolveDefaultMountElevationM(recipeId, boundsMeters?.[1] ?? 0, ceilingH)
+    if (Number.isFinite(parsedX) && Number.isFinite(parsedZ)) {
+      return [Number(parsedX.toFixed(2)), mountY, Number(parsedZ.toFixed(2))]
+    }
+    // Auto-grid fallback: nudge past any doorway swing zone so auto-placed SKUs never block doors
     const count = Object.values(liveNodes).filter((n) => String(n.type) === 'catalog:sku-item').length
+    const wM = boundsMeters?.[0] ?? 0.6
+    const dM = boundsMeters?.[2] ?? 0.6
+    for (let attempt = 0; attempt < 18; attempt++) {
+      const idx = count + attempt
+      const candX = Number.isFinite(parsedX) ? Number(parsedX.toFixed(2)) : Number((((idx % 6) - 2.5) * 1.4).toFixed(2))
+      const candZ = Number.isFinite(parsedZ) ? Number(parsedZ.toFixed(2)) : Number((Math.floor(idx / 6) * 1.4).toFixed(2))
+      const conflict = findDoorwayClearanceConflict(
+        liveNodes as Record<string, Record<string, unknown>>,
+        levelId,
+        candX,
+        candZ,
+        wM,
+        dM,
+        mountY,
+      )
+      if (!conflict) return [candX, mountY, candZ]
+    }
     const autoX = Number((((count % 6) - 2.5) * 1.4).toFixed(2))
     const autoZ = Number((Math.floor(count / 6) * 1.4).toFixed(2))
     return [
       Number.isFinite(parsedX) ? Number(parsedX.toFixed(2)) : autoX,
-      0,
+      mountY,
       Number.isFinite(parsedZ) ? Number(parsedZ.toFixed(2)) : autoZ,
     ]
   }
@@ -270,12 +302,14 @@ export default function CatalogHostPanel() {
     }
     try {
       setForgeError(null)
+      const bounds = resolveSkuBoundsMeters(skuRec)
+      const placementPos = computePlacementCoords(liveNodes, levelId, skuRec.recipeId, bounds)
       const res = catalogAgentOperations.catalog_place_sku(
         liveNodes as unknown as Parameters<typeof catalogAgentOperations.catalog_place_sku>[0],
         {
           sku: skuRec.sku,
           levelId,
-          position: computePlacementCoords(liveNodes),
+          position: placementPos,
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,
@@ -284,6 +318,8 @@ export default function CatalogHostPanel() {
         { activeLevelId: levelId } as Parameters<typeof catalogAgentOperations.catalog_place_sku>[2],
       )
       commitCreatedNodes(res.changes.create)
+      const warning = (res.result as { doorwayWarning?: string }).doorwayWarning
+      if (warning) setForgeStatus(`Placed ${skuRec.sku} — ${warning}`)
     } catch (err) {
       setForgeError(err instanceof Error ? err.message : String(err))
     }
@@ -411,7 +447,7 @@ export default function CatalogHostPanel() {
           customModelUrl,
           customDimensionsMm,
           levelId,
-          position: computePlacementCoords(liveNodes),
+          position: computePlacementCoords(liveNodes, levelId, selectedRegRecipe.id),
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,
@@ -488,7 +524,7 @@ export default function CatalogHostPanel() {
           customModelUrl,
           customDimensionsMm,
           levelId,
-          position: computePlacementCoords(liveNodes),
+          position: computePlacementCoords(liveNodes, levelId, selectedSiteRecipe.id),
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,

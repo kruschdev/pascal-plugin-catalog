@@ -193,4 +193,39 @@ describe('Pascal Plugin API v1 Contract & Headless Agent Operations', () => {
     const directBom = buildCatalogBom(scene3 as never)
     expect(formatCatalogBomCsv(directBom)).toContain('Grand Total')
   })
+
+  test('mounts lighting & upper cabinetry at realistic ceiling/wall elevations and flags doorway conflicts', () => {
+    const houseScene = {
+      level_1: { id: 'level_1', object: 'node', type: 'level', parentId: null, visible: true, name: 'Main', height: 2.8 },
+      wall_rear: { id: 'wall_rear', object: 'node', type: 'wall', parentId: 'level_1', start: [-6.5, 6.5], end: [6.5, 6.5], height: 2.8 },
+      door_french: { id: 'door_french', object: 'node', type: 'door', parentId: 'wall_rear', name: 'Rear Garden French Door', position: [3.2, 1.065, 0], width: 1.8, height: 2.13 },
+    } as unknown as SceneNodes
+
+    // Ceiling chandelier hangs cleanly from ceiling (2.8 - 0.61 = 2.19m), not buried at y = 0
+    const chd = catalogAgentOperations.catalog_place_sku(houseScene, { sku: 'KCH-43997BK', roomName: 'Kitchen' }, DEMO_CTX)
+    const chdPos = (chd.changes.create![0]!.node as unknown as { position: [number, number, number] }).position
+    expect(chdPos[1]).toBeGreaterThan(2.0)
+    expect(chdPos[1]).toBeLessThan(2.8)
+
+    // Under-cabinet bar mounts at 1.38m AFF
+    const uc = catalogAgentOperations.catalog_place_sku(houseScene, { sku: 'CE-UC24-5CCT', roomName: 'Kitchen' }, DEMO_CTX)
+    const ucPos = (uc.changes.create![0]!.node as unknown as { position: [number, number, number] }).position
+    expect(ucPos[1]).toBeCloseTo(1.38, 2)
+
+    // Base cabinet placed right in front of the French door (-3.3, 6.5) emits doorwayWarning
+    const blocked = catalogAgentOperations.catalog_place_sku(
+      houseScene,
+      { sku: 'AW-SB36-RDG', position: [-3.5, 0, 5.95], roomName: 'Kitchen' },
+      DEMO_CTX,
+    )
+    expect(blocked.result.doorwayWarning).toContain('Rear Garden French Door')
+
+    // Base cabinet placed on the solid west wall (-6.1, 3.2) clears all doors
+    const clear = catalogAgentOperations.catalog_place_sku(
+      houseScene,
+      { sku: 'AW-SB36-RDG', position: [-6.1, 0, 3.2], roomName: 'Kitchen' },
+      DEMO_CTX,
+    )
+    expect(clear.result.doorwayWarning).toBeUndefined()
+  })
 })

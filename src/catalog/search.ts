@@ -298,3 +298,164 @@ export function resolveSkuModelUrl(
   const normalizedBase = sanitizeAssetBaseUrl(config.assetBaseUrl)
   return `${normalizedBase}${rel}`
 }
+
+const CEILING_MOUNTED_RECIPES = new Set([
+  'lighting-chandelier-linear',
+  'lighting-island-pendant',
+  'lighting-flush-mount',
+  'lighting-recessed-can',
+  'lighting-ceiling-fan',
+  'lighting-track-bar',
+  'door-garage-opener',
+])
+
+const UNDER_CABINET_OR_UPPER_RECIPES = new Set([
+  'lighting-under-cabinet-bar',
+  'cabinet-wall-upper',
+])
+
+const WALL_SCONCE_RECIPES = new Set([
+  'lighting-wall-sconce',
+  'lighting-vanity-sconce',
+])
+
+/**
+ * Resolve realistic architectural Y mount elevation (meters AFF) for a catalog SKU recipe
+ * so ceiling chandeliers/pendants/fans hang flush from the ceiling, under-cabinet LED bars
+ * and upper wall cabinets mount at 1.38 m AFF, sconces mount at eye level, and EVSE/panels
+ * mount at 1.22 m AFF instead of dropping on the floor at y = 0.
+ */
+export function resolveDefaultMountElevationM(
+  recipeId: string | undefined,
+  boundsHeightM = 0,
+  ceilingHeightM = 2.8,
+): number {
+  const id = String(recipeId ?? '').trim().toLowerCase()
+  const ceilH = Number.isFinite(ceilingHeightM) && ceilingHeightM >= 2.1 && ceilingHeightM <= 8 ? ceilingHeightM : 2.8
+  const h = Number.isFinite(boundsHeightM) && boundsHeightM > 0 ? boundsHeightM : 0
+
+  if (CEILING_MOUNTED_RECIPES.has(id)) {
+    return Number(Math.max(1.85, Math.min(ceilH - 0.04, ceilH - h)).toFixed(3))
+  }
+  if (UNDER_CABINET_OR_UPPER_RECIPES.has(id) || id.startsWith('cabinet-wall-')) {
+    return 1.38
+  }
+  if (WALL_SCONCE_RECIPES.has(id)) {
+    return 1.75
+  }
+  if (id === 'lighting-exterior-lantern') {
+    return 1.85
+  }
+  if (id === 'electrical-ev-charger' || id.startsWith('electrical-panel')) {
+    return 1.22
+  }
+  if (id.startsWith('window-')) {
+    return 0.91
+  }
+  return 0
+}
+
+type SceneNodeLikeMinimal = {
+  id?: string
+  type?: string
+  name?: string
+  parentId?: string | null
+  height?: number
+  width?: number
+  start?: [number, number]
+  end?: [number, number]
+  position?: [number, number, number]
+}
+
+/**
+ * Resolve the active level's ceiling height (meters) from wall heights or level height.
+ */
+export function resolveLevelCeilingHeightM(
+  nodes: Readonly<Record<string, SceneNodeLikeMinimal>>,
+  levelId?: string | null,
+): number {
+  const wallHeights: number[] = []
+  for (const n of Object.values(nodes)) {
+    if (n.type === 'wall' && (!levelId || n.parentId === levelId)) {
+      const h = Number(n.height)
+      if (Number.isFinite(h) && h >= 2.1 && h <= 8) wallHeights.push(h)
+    }
+  }
+  if (wallHeights.length > 0) {
+    wallHeights.sort((a, b) => a - b)
+    return wallHeights[Math.floor(wallHeights.length / 2)]!
+  }
+  if (levelId) {
+    const lvl = nodes[levelId]
+    const lh = Number(lvl?.height)
+    if (Number.isFinite(lh) && lh >= 2.1 && lh <= 8) return lh
+  }
+  return 2.8
+}
+
+export type DoorwayClearanceConflict = {
+  doorId: string
+  doorName: string
+  doorCenter: readonly [number, number]
+  distanceM: number
+}
+
+/**
+ * Check whether placing an object footprint `(x, z, widthM, depthM)` at elevation `mountY`
+ * intrudes into any door opening's egress/swing clearance zone on `levelId`.
+ * Overhead fixtures (`mountY >= 2.05`) are exempt because they clear doorway head height.
+ */
+export function findDoorwayClearanceConflict(
+  nodes: Readonly<Record<string, SceneNodeLikeMinimal>>,
+  levelId: string | null | undefined,
+  x: number,
+  z: number,
+  widthM = 0.6,
+  depthM = 0.6,
+  mountY = 0,
+): DoorwayClearanceConflict | null {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return null
+  if (Number.isFinite(mountY) && mountY >= 2.05) return null
+
+  const halfExtent = Math.max(widthM, depthM) * 0.5
+  for (const n of Object.values(nodes)) {
+    if (n.type !== 'door') continue
+    const wall = n.parentId ? nodes[n.parentId] : undefined
+    if (!wall || wall.type !== 'wall') continue
+    if (levelId && wall.parentId && wall.parentId !== levelId) continue
+    if (!Array.isArray(wall.start) || !Array.isArray(wall.end) || !Array.isArray(n.position)) continue
+
+    const [sx, sz] = wall.start
+    const [ex, ez] = wall.end
+    const dx = ex - sx
+    const dz = ez - sz
+    const len = Math.hypot(dx, dz)
+    if (len < 1e-4) continue
+    const ux = dx / len
+    const uz = dz / len
+    const nx = -uz
+    const nz = ux
+
+    const alongT = Number(n.position[0] ?? 0)
+    const doorW = Number.isFinite(Number(n.width)) && Number(n.width) > 0.3 ? Number(n.width) : 0.92
+    const doorCx = sx + ux * alongT
+    const doorCz = sz + uz * alongT
+
+    const relX = x - doorCx
+    const relZ = z - doorCz
+    const projAlong = Math.abs(relX * ux + relZ * uz)
+    const projPerp = Math.abs(relX * nx + relZ * nz)
+
+    const alongLimit = doorW * 0.5 + halfExtent + 0.12
+    const perpLimit = 0.92 + halfExtent
+    if (projAlong < alongLimit && projPerp < perpLimit) {
+      return {
+        doorId: String(n.id ?? 'door'),
+        doorName: String(n.name ?? 'Door'),
+        doorCenter: [Number(doorCx.toFixed(2)), Number(doorCz.toFixed(2))],
+        distanceM: Number(Math.hypot(relX, relZ).toFixed(2)),
+      }
+    }
+  }
+  return null
+}
