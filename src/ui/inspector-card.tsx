@@ -8,7 +8,7 @@
 
 import { type AnyNode, runAsSingleSceneHistoryStep } from '@pascal-app/core'
 import { useScene } from '@pascal-app/editor'
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { catalogAgentOperations } from '../agent-operations'
 import {
   type CatalogSceneNodeLike,
@@ -20,14 +20,11 @@ import {
   TRADE_COLORS,
   TRADE_LABELS,
 } from '../catalog'
-
-function fmtUsd(val: unknown): string {
-  const n = typeof val === 'number' && Number.isFinite(val) ? val : 0
-  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-}
+import { fmtUsd } from './format'
 
 export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
   const updateNodes = useScene((s) => s.updateNodes)
+  const [swapErrorState, setSwapErrorState] = useState<{ nodeId: string; message: string } | null>(null)
 
   const raw = node as unknown as CatalogSceneNodeLike | undefined
   const isCatalogItem = Boolean(raw && raw.type === 'catalog:sku-item')
@@ -59,22 +56,29 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
 
   if (!isCatalogItem || !raw) return null
 
+  const swapError = swapErrorState?.nodeId === raw.id ? swapErrorState.message : null
+
   const handleSwap = (newSku: string) => {
     if (!newSku || newSku === skuCode) return
-    const currentNodes = useScene.getState().nodes
-    const res = catalogAgentOperations.catalog_swap_sku(
-      currentNodes as unknown as Parameters<typeof catalogAgentOperations.catalog_swap_sku>[0],
-      { nodeId: raw.id, newSku },
-    )
-    if (res.changes.update && res.changes.update.length > 0) {
-      runAsSingleSceneHistoryStep(useScene, () => {
-        updateNodes(
-          (res.changes.update ?? []).map((u) => ({
-            id: u.id as AnyNode['id'],
-            data: u.data,
-          })),
-        )
-      })
+    setSwapErrorState(null)
+    try {
+      const currentNodes = useScene.getState().nodes
+      const res = catalogAgentOperations.catalog_swap_sku(
+        currentNodes as unknown as Parameters<typeof catalogAgentOperations.catalog_swap_sku>[0],
+        { nodeId: raw.id, newSku },
+      )
+      if (res.changes.update && res.changes.update.length > 0) {
+        runAsSingleSceneHistoryStep(useScene, () => {
+          updateNodes(
+            (res.changes.update ?? []).map((u) => ({
+              id: u.id as AnyNode['id'],
+              data: u.data,
+            })),
+          )
+        })
+      }
+    } catch (err) {
+      setSwapErrorState({ nodeId: raw.id, message: err instanceof Error ? err.message : String(err) })
     }
   }
 
@@ -83,6 +87,12 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
   const recDims = Array.isArray(rec?.dimensionsMm) && rec.dimensionsMm.length === 3 ? rec.dimensionsMm.join('×') : 'N/A'
   const recGlbKb = rec && Number.isFinite(rec.glbBytes) ? `${(rec.glbBytes / 1024).toFixed(1)} KB` : 'On-demand'
   const recTris = rec && Number.isFinite(rec.triangles) && rec.triangles > 0 ? `${rec.triangles} tris` : 'Verified B-Rep'
+  const hasPriceOverride =
+    typeof raw.unitPriceOverrideUsd === 'number' &&
+    Number.isFinite(raw.unitPriceOverrideUsd) &&
+    raw.unitPriceOverrideUsd >= 0
+  const recColor = rec ? (TRADE_COLORS[rec.trade] ?? '#94a3b8') : '#94a3b8'
+  const customColor = customRecipe ? (TRADE_COLORS[customRecipe.trade] ?? '#94a3b8') : '#94a3b8'
 
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
@@ -92,8 +102,8 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
             style={{
               padding: '6px 8px',
               borderRadius: 6,
-              background: `${TRADE_COLORS[rec.trade]}22`,
-              border: `1px solid ${TRADE_COLORS[rec.trade]}88`,
+              background: `${recColor}22`,
+              border: `1px solid ${recColor}88`,
               display: 'flex',
               justifyContent: 'space-between',
               fontWeight: 700,
@@ -101,7 +111,7 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
             }}
           >
             <span>{rec.sku}</span>
-            <span>{TRADE_LABELS[rec.trade]}</span>
+            <span>{TRADE_LABELS[rec.trade] ?? rec.trade}</span>
           </div>
           <div style={{ fontWeight: 600 }}>{rec.name}</div>
           <div style={{ opacity: 0.78, fontSize: 11, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
@@ -109,7 +119,8 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
             <span>CSI: {rec.csiDivision}</span>
             <span>Supplier: {rec.retailChannel}</span>
             <span>
-              Price: {fmtUsd(rec.estUnitPriceUsd)}/{rec.unitOfMeasure}
+              Price: {fmtUsd(hasPriceOverride ? raw.unitPriceOverrideUsd : rec.estUnitPriceUsd)}/{rec.unitOfMeasure}
+              {hasPriceOverride ? ' (override)' : ''}
             </span>
             <span>Callout: {rec.nominalCallout}</span>
             <span>Size: {recDims} mm</span>
@@ -150,6 +161,7 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
               </select>
             </label>
           )}
+          {swapError && <div style={{ color: '#f87171', fontSize: 11 }}>{swapError}</div>}
         </>
       ) : customRecipe ? (
         <>
@@ -157,8 +169,8 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
             style={{
               padding: '6px 8px',
               borderRadius: 6,
-              background: `${TRADE_COLORS[customRecipe.trade]}22`,
-              border: `1px solid ${TRADE_COLORS[customRecipe.trade]}88`,
+              background: `${customColor}22`,
+              border: `1px solid ${customColor}88`,
               display: 'flex',
               justifyContent: 'space-between',
               fontWeight: 700,
@@ -167,7 +179,7 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
           >
             <span>{skuCode}</span>
             <span>
-              {isSiteBuilt ? 'Site-Built' : raw.customManufacturer || 'Real SKU'} · {TRADE_LABELS[customRecipe.trade]}
+              {isSiteBuilt ? 'Site-Built' : raw.customManufacturer || 'Real SKU'} · {TRADE_LABELS[customRecipe.trade] ?? customRecipe.trade}
             </span>
           </div>
           <div style={{ fontWeight: 600 }}>{raw.name || customRecipe.defaultName}</div>

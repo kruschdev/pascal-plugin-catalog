@@ -18,18 +18,50 @@ export const BUILTIN_SKU_ITEMS: readonly CatalogSkuRecord[] = BUILTIN_SKU_MANIFE
 
 const BY_SKU = new Map<string, CatalogSkuRecord>()
 const BY_SLUG = new Map<string, CatalogSkuRecord>()
-const BY_PASCAL_ID = new Map<string, CatalogSkuRecord[]>()
+const BY_PASCAL_ID = new Map<string, readonly CatalogSkuRecord[]>()
 const RUNTIME_BY_SKU = new Map<string, CatalogSkuRecord>()
 const RUNTIME_BY_SLUG = new Map<string, CatalogSkuRecord>()
+const SEARCH_HAYSTACK_CACHE = new WeakMap<CatalogSkuRecord, string>()
 
-for (const item of BUILTIN_SKU_ITEMS) {
-  BY_SKU.set(item.sku.toLowerCase(), item)
-  BY_SLUG.set(item.slug.toLowerCase(), item)
-  if (item.pascalSkuId) {
-    const k = item.pascalSkuId.toLowerCase()
-    const bucket = BY_PASCAL_ID.get(k)
-    if (bucket) bucket.push(item)
-    else BY_PASCAL_ID.set(k, [item])
+function getSearchHaystack(it: CatalogSkuRecord): string {
+  const cached = SEARCH_HAYSTACK_CACHE.get(it)
+  if (cached !== undefined) return cached
+  const hay = [
+    it.sku,
+    it.slug,
+    it.name,
+    it.manufacturer,
+    it.series,
+    it.recipeId,
+    it.category,
+    it.retailChannel,
+    it.nominalCallout,
+    it.retailCategory,
+    it.csiDivision,
+    it.pascalSkuId ?? '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  SEARCH_HAYSTACK_CACHE.set(it, hay)
+  return hay
+}
+
+{
+  const tempByPascal = new Map<string, CatalogSkuRecord[]>()
+  for (const item of BUILTIN_SKU_ITEMS) {
+    BY_SKU.set(item.sku.trim().toLowerCase(), item)
+    BY_SLUG.set(item.slug.trim().toLowerCase(), item)
+    if (item.pascalSkuId) {
+      const k = item.pascalSkuId.trim().toLowerCase()
+      if (k) {
+        const bucket = tempByPascal.get(k)
+        if (bucket) bucket.push(item)
+        else tempByPascal.set(k, [item])
+      }
+    }
+  }
+  for (const [k, bucket] of tempByPascal.entries()) {
+    BY_PASCAL_ID.set(k, Object.freeze(bucket))
   }
 }
 
@@ -39,19 +71,55 @@ for (const item of BUILTIN_SKU_ITEMS) {
  * immediately discoverable via `getSkuByCode`, `searchSkus`, `getSwapCandidates`, and `getCatalogFacets`.
  */
 export function registerRuntimeSku(record: CatalogSkuRecord): CatalogSkuRecord {
-  const skuKey = String(record.sku || '').trim().toLowerCase()
-  const slugKey = String(record.slug || '').trim().toLowerCase()
+  const trimmedSku = String(record.sku || '').trim()
+  const trimmedSlug = String(record.slug || '').trim()
+  const skuKey = trimmedSku.toLowerCase()
+  const slugKey = trimmedSlug.toLowerCase()
   if (!skuKey || !slugKey) {
     throw new Error('Runtime SKU registration requires non-empty sku and slug.')
   }
-  if (BY_SKU.has(skuKey) || BY_SLUG.has(slugKey)) {
-    throw new Error(`SKU "${record.sku}" collides with a built-in catalog SKU.`)
+  if (isBuiltinSkuCode(skuKey) || isBuiltinSkuCode(slugKey)) {
+    throw new Error(`SKU "${trimmedSku}" collides with a built-in catalog SKU.`)
   }
+  const existingSlugOwner = RUNTIME_BY_SLUG.get(slugKey)
+  if (existingSlugOwner && existingSlugOwner.sku.toLowerCase() !== skuKey) {
+    throw new Error(`Slug "${trimmedSlug}" collides with existing runtime SKU "${existingSlugOwner.sku}".`)
+  }
+  const existingSkuAsSlugOwner = RUNTIME_BY_SLUG.get(skuKey)
+  if (existingSkuAsSlugOwner && existingSkuAsSlugOwner.sku.toLowerCase() !== skuKey) {
+    throw new Error(`SKU "${trimmedSku}" collides with existing runtime slug "${existingSkuAsSlugOwner.slug}".`)
+  }
+  const existingSlugAsSkuOwner = RUNTIME_BY_SKU.get(slugKey)
+  if (existingSlugAsSkuOwner && existingSlugAsSkuOwner.sku.toLowerCase() !== skuKey) {
+    throw new Error(`Slug "${trimmedSlug}" collides with existing runtime SKU "${existingSlugAsSkuOwner.sku}".`)
+  }
+  if (record.specUrl !== undefined && record.specUrl.trim() !== '' && !isSafeHttpUrl(record.specUrl)) {
+    throw new Error(`Unsafe runtime SKU specUrl "${String(record.specUrl)}"`)
+  }
+
+  const normalizedDims: readonly [number, number, number] =
+    Array.isArray(record.dimensionsMm) &&
+    record.dimensionsMm.length === 3 &&
+    record.dimensionsMm.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+      ? Object.freeze([record.dimensionsMm[0], record.dimensionsMm[1], record.dimensionsMm[2]] as const)
+      : Object.freeze([400, 400, 200] as const)
+
+  const normalized: CatalogSkuRecord = {
+    ...record,
+    sku: trimmedSku,
+    slug: trimmedSlug,
+    ...(record.specUrl?.trim() ? { specUrl: record.specUrl.trim() } : { specUrl: undefined }),
+    ...(record.dimensionsImperial ? { dimensionsImperial: Object.freeze({ ...record.dimensionsImperial }) } : {}),
+    dimensionsMm: normalizedDims,
+  }
+  // Validate modelPath immediately at registration time so corrupt paths never enter the live index
+  resolveSkuModelUrl(normalized)
+
   const prev = RUNTIME_BY_SKU.get(skuKey)
-  if (prev && prev.slug.toLowerCase() !== slugKey) {
-    RUNTIME_BY_SLUG.delete(prev.slug.toLowerCase())
+  if (prev && prev.slug.trim().toLowerCase() !== slugKey) {
+    RUNTIME_BY_SLUG.delete(prev.slug.trim().toLowerCase())
   }
-  const frozen = Object.freeze({ ...record })
+  const frozen = Object.freeze(normalized)
   RUNTIME_BY_SKU.set(skuKey, frozen)
   RUNTIME_BY_SLUG.set(slugKey, frozen)
   return frozen
@@ -103,14 +171,15 @@ export function getSkuByCode(skuOrSlug: string): CatalogSkuRecord | undefined {
  */
 export function getSkusByPascalId(pascalSkuId: string): readonly CatalogSkuRecord[] {
   const needle = String(pascalSkuId || '').trim().toLowerCase()
+  if (!needle) return []
   const builtIn = BY_PASCAL_ID.get(needle) ?? []
   if (RUNTIME_BY_SKU.size === 0) return builtIn
-  const runtimeHits = [...RUNTIME_BY_SKU.values()].filter((r) => r.pascalSkuId?.toLowerCase() === needle)
+  const runtimeHits = [...RUNTIME_BY_SKU.values()].filter((r) => r.pascalSkuId?.trim().toLowerCase() === needle)
   return runtimeHits.length > 0 ? [...runtimeHits, ...builtIn] : builtIn
 }
 
 /**
- * Search and filter all 606+ real-world manufacturer SKUs (including runtime supply-house SKUs)
+ * Search and filter all 678+ real-world manufacturer SKUs (including runtime supply-house SKUs)
  * across trade, brand, aisle, CSI, and price.
  */
 export function searchSkus(filter: SkuSearchFilter = {}): CatalogSkuRecord[] {
@@ -119,23 +188,24 @@ export function searchSkus(filter: SkuSearchFilter = {}): CatalogSkuRecord[] {
     : getAllCatalogSkus()
 
   if (filter.trade) {
-    const t = String(filter.trade).toLowerCase()
-    list = list.filter((it) => it.trade === t)
+    const t = String(filter.trade).trim().toLowerCase()
+    if (t) list = list.filter((it) => it.trade === t)
   }
   if (filter.manufacturer) {
-    const m = String(filter.manufacturer).toLowerCase()
-    list = list.filter((it) => it.manufacturer.toLowerCase().includes(m))
+    const m = String(filter.manufacturer).trim().toLowerCase()
+    if (m) list = list.filter((it) => it.manufacturer.toLowerCase().includes(m))
   }
   if (filter.recipeId) {
-    list = list.filter((it) => it.recipeId === filter.recipeId)
+    const r = String(filter.recipeId).trim().toLowerCase()
+    if (r) list = list.filter((it) => it.recipeId.toLowerCase() === r)
   }
   if (filter.department) {
-    const d = String(filter.department).toLowerCase()
-    list = list.filter((it) => it.retailCategory.toLowerCase().includes(d))
+    const d = String(filter.department).trim().toLowerCase()
+    if (d) list = list.filter((it) => it.retailCategory.toLowerCase().includes(d))
   }
   if (filter.csiPrefix) {
     const pfx = String(filter.csiPrefix).trim()
-    list = list.filter((it) => it.csiDivision.startsWith(pfx))
+    if (pfx) list = list.filter((it) => it.csiDivision.startsWith(pfx))
   }
   if (typeof filter.maxPriceUsd === 'number' && Number.isFinite(filter.maxPriceUsd)) {
     const maxPrice = filter.maxPriceUsd
@@ -148,29 +218,17 @@ export function searchSkus(filter: SkuSearchFilter = {}): CatalogSkuRecord[] {
       .filter(Boolean)
     if (tokens.length > 0) {
       list = list.filter((it) => {
-        const hay = [
-          it.sku,
-          it.slug,
-          it.name,
-          it.manufacturer,
-          it.series,
-          it.nominalCallout,
-          it.retailCategory,
-          it.csiDivision,
-          it.pascalSkuId ?? '',
-        ]
-          .join(' ')
-          .toLowerCase()
+        const hay = getSearchHaystack(it)
         return tokens.every((tok) => hay.includes(tok))
       })
     }
   }
 
-  const limit =
-    typeof filter.limit === 'number' && Number.isFinite(filter.limit) && filter.limit > 0
-      ? Math.floor(filter.limit)
-      : list.length
-  return list.slice(0, limit)
+  if (typeof filter.limit === 'number' && Number.isFinite(filter.limit)) {
+    if (filter.limit <= 0) return []
+    return list.slice(0, Math.floor(filter.limit))
+  }
+  return list.slice()
 }
 
 /**
@@ -199,8 +257,15 @@ export function getCatalogFacets(items: readonly CatalogSkuRecord[] = getAllCata
 
   for (const it of items) {
     byTrade[it.trade] = (byTrade[it.trade] ?? 0) + 1
-    byManufacturer[it.manufacturer] = (byManufacturer[it.manufacturer] ?? 0) + 1
-    const dept = it.retailCategory.split('>').slice(0, 2).join('>').trim()
+    const mfr = it.manufacturer.trim() || 'Unknown'
+    byManufacturer[mfr] = (byManufacturer[mfr] ?? 0) + 1
+    const dept =
+      it.retailCategory
+        .split('>')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' > ') || 'Uncategorized'
     byDepartment[dept] = (byDepartment[dept] ?? 0) + 1
     totalBytes += Number.isFinite(it.glbBytes) ? it.glbBytes : 0
     if (it.pascalSkuId) pascalLinkedCount += 1
@@ -221,29 +286,49 @@ export function getCatalogFacets(items: readonly CatalogSkuRecord[] = getAllCata
  * Resolve the Three.js world-space meter bounds `[widthM, heightM, depthM]` for a SKU.
  */
 export function resolveSkuBoundsMeters(sku: CatalogSkuRecord): readonly [number, number, number] {
-  const [wMm, hMm, dMm] = sku.dimensionsMm
-  return [
-    Math.max(0.02, Number((wMm / 1000).toFixed(4))),
-    Math.max(0.02, Number((hMm / 1000).toFixed(4))),
-    Math.max(0.02, Number((dMm / 1000).toFixed(4))),
-  ]
+  const toMeters = (mm: unknown): number =>
+    typeof mm === 'number' && Number.isFinite(mm) && mm > 0 ? Math.max(0.02, Number((mm / 1000).toFixed(4))) : 0.02
+  const dims = Array.isArray(sku.dimensionsMm) ? sku.dimensionsMm : [20, 20, 20]
+  return [toMeters(dims[0]), toMeters(dims[1]), toMeters(dims[2])]
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
+
+function safeDecodeForChecks(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
+}
+
+function hasUnsafePathChars(raw: string): boolean {
+  if (CONTROL_CHAR_RE.test(raw) || raw.includes('\\') || raw.includes('..')) return true
+  let cur = raw
+  for (let pass = 0; pass < 3; pass++) {
+    const decoded = safeDecodeForChecks(cur)
+    if (decoded === null) return true
+    if (CONTROL_CHAR_RE.test(decoded) || decoded.includes('\\') || decoded.includes('..')) return true
+    if (decoded === cur) break
+    cur = decoded
+  }
+  return false
+}
 
 /**
  * Validate an `http:` or `https:` URL with no control characters, traversal segments, or embedded credentials.
  */
 export function isSafeHttpUrl(raw: string): boolean {
   const trimmed = String(raw ?? '').trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes('\\') || trimmed.includes('..')) {
+  if (!trimmed || hasUnsafePathChars(trimmed)) {
     return false
   }
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
     if (parsed.username || parsed.password) return false
+    if (hasUnsafePathChars(parsed.pathname)) return false
     return true
   } catch {
     return false
@@ -253,11 +338,11 @@ export function isSafeHttpUrl(raw: string): boolean {
 /**
  * Validate an `assetBaseUrl`: permits only safe root-relative (`/assets/...`),
  * dot-relative (`./skus/...`), or `http:`/`https:` URLs (blocks `javascript:`, `data:`,
- * `file:`, protocol-relative `//`, backslashes, control chars, and `..` traversal).
+ * `file:`, protocol-relative `//`, query/fragment `?`/`#`, backslashes, control chars, and `..` traversal).
  */
 export function isSafeAssetBaseUrl(raw: string): boolean {
   const trimmed = String(raw ?? '').trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes('\\') || trimmed.includes('..')) {
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#') || hasUnsafePathChars(trimmed)) {
     return false
   }
   if (trimmed.startsWith('/')) {
@@ -288,12 +373,29 @@ export function resolveSkuModelUrl(
   sku: CatalogSkuRecord,
   config: Partial<CatalogAssetResolverConfig> = {},
 ): string {
-  const rel = String(sku.modelPath ?? '')
-    .trim()
-    .replace(/^\.\//, '')
-    .replace(/^\/+/, '')
-  if (!rel || CONTROL_CHAR_RE.test(rel) || rel.includes('..') || rel.includes('\\') || SCHEME_PREFIX_RE.test(rel)) {
+  const rawPath = String(sku.modelPath ?? '').trim()
+  if (!rawPath) {
     throw new Error(`Unsafe SKU modelPath "${String(sku.modelPath)}"`)
+  }
+  // Allow pre-resolved safe http(s) URLs (e.g. runtime-registered custom bridge GLBs)
+  if ((rawPath.startsWith('http://') || rawPath.startsWith('https://')) && isSafeAssetBaseUrl(rawPath)) {
+    return rawPath
+  }
+  const isRootRelative = rawPath.startsWith('/') && !rawPath.startsWith('//')
+  const rel = rawPath.replace(/^\.\//, '').replace(/^\/+/, '')
+  const segments = rel.split('/')
+  if (
+    !rel ||
+    rel.includes('?') ||
+    rel.includes('#') ||
+    hasUnsafePathChars(rel) ||
+    SCHEME_PREFIX_RE.test(rel) ||
+    segments.some((seg) => !seg || seg === '.' || seg === '..')
+  ) {
+    throw new Error(`Unsafe SKU modelPath "${String(sku.modelPath)}"`)
+  }
+  if (isRootRelative) {
+    return `/${rel}`
   }
   const normalizedBase = sanitizeAssetBaseUrl(config.assetBaseUrl)
   return `${normalizedBase}${rel}`
@@ -311,6 +413,7 @@ const CEILING_MOUNTED_RECIPES = new Set([
 
 const UNDER_CABINET_OR_UPPER_RECIPES = new Set([
   'lighting-under-cabinet-bar',
+  'cabinet-wall-shaker',
   'cabinet-wall-upper',
 ])
 
@@ -321,8 +424,9 @@ const WALL_SCONCE_RECIPES = new Set([
 
 /**
  * Resolve realistic architectural Y mount elevation (meters AFF) for a catalog SKU recipe
- * so ceiling chandeliers/pendants/fans hang flush from the ceiling, under-cabinet LED bars
- * and upper wall cabinets mount at 1.38 m AFF, sconces mount at eye level, and EVSE/panels
+ * so ceiling chandeliers/pendants/fans hang flush from the ceiling (without punching through
+ * low ceilings), under-cabinet LED bars and upper wall cabinets mount at 1.38 m AFF, sconces
+ * mount at eye level, garage safety sensors mount at 6" AFF (0.152 m), and EVSE/breaker panels
  * mount at 1.22 m AFF instead of dropping on the floor at y = 0.
  */
 export function resolveDefaultMountElevationM(
@@ -335,7 +439,9 @@ export function resolveDefaultMountElevationM(
   const h = Number.isFinite(boundsHeightM) && boundsHeightM > 0 ? boundsHeightM : 0
 
   if (CEILING_MOUNTED_RECIPES.has(id)) {
-    return Number(Math.max(1.85, Math.min(ceilH - 0.04, ceilH - h)).toFixed(3))
+    const drop = h > 0 ? h : 0.04
+    const flushY = Math.max(0, ceilH - drop)
+    return Number(flushY.toFixed(3))
   }
   if (UNDER_CABINET_OR_UPPER_RECIPES.has(id) || id.startsWith('cabinet-wall-')) {
     return 1.38
@@ -346,8 +452,15 @@ export function resolveDefaultMountElevationM(
   if (id === 'lighting-exterior-lantern') {
     return 1.85
   }
-  if (id === 'electrical-ev-charger' || id.startsWith('electrical-panel')) {
+  if (
+    id === 'electrical-ev-charger' ||
+    id.startsWith('electrical-breaker-panel') ||
+    id.startsWith('electrical-panel')
+  ) {
     return 1.22
+  }
+  if (id === 'door-garage-safety-sensors') {
+    return 0.152
   }
   if (id.startsWith('window-')) {
     return 0.91
@@ -355,16 +468,16 @@ export function resolveDefaultMountElevationM(
   return 0
 }
 
-type SceneNodeLikeMinimal = {
-  id?: string
-  type?: string
-  name?: string
-  parentId?: string | null
-  height?: number
-  width?: number
-  start?: [number, number]
-  end?: [number, number]
-  position?: [number, number, number]
+export type SceneNodeLikeMinimal = {
+  readonly id?: string
+  readonly type?: string
+  readonly name?: string
+  readonly parentId?: string | null
+  readonly height?: number
+  readonly width?: number
+  readonly start?: readonly [number, number]
+  readonly end?: readonly [number, number]
+  readonly position?: readonly [number, number, number]
 }
 
 /**
@@ -403,7 +516,7 @@ export type DoorwayClearanceConflict = {
 /**
  * Check whether placing an object footprint `(x, z, widthM, depthM)` at elevation `mountY`
  * intrudes into any door opening's egress/swing clearance zone on `levelId`.
- * Overhead fixtures (`mountY >= 2.05`) are exempt because they clear doorway head height.
+ * Overhead fixtures clearing the door's head height (`mountY >= doorH`) are exempt.
  */
 export function findDoorwayClearanceConflict(
   nodes: Readonly<Record<string, SceneNodeLikeMinimal>>,
@@ -415,28 +528,48 @@ export function findDoorwayClearanceConflict(
   mountY = 0,
 ): DoorwayClearanceConflict | null {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return null
-  if (Number.isFinite(mountY) && mountY >= 2.05) return null
 
-  const halfExtent = Math.max(widthM, depthM) * 0.5
+  const safeW = Number.isFinite(widthM) && widthM > 0 ? widthM : 0.6
+  const safeD = Number.isFinite(depthM) && depthM > 0 ? depthM : 0.6
+  const safeMountY = Number.isFinite(mountY) ? mountY : 0
+
   for (const n of Object.values(nodes)) {
     if (n.type !== 'door') continue
+    const doorH = Number.isFinite(Number(n.height)) && Number(n.height) > 0.5 ? Number(n.height) : 2.05
+    if (safeMountY >= doorH) continue
+
     const wall = n.parentId ? nodes[n.parentId] : undefined
     if (!wall || wall.type !== 'wall') continue
     if (levelId && wall.parentId && wall.parentId !== levelId) continue
-    if (!Array.isArray(wall.start) || !Array.isArray(wall.end) || !Array.isArray(n.position)) continue
+    if (
+      !Array.isArray(wall.start) ||
+      wall.start.length < 2 ||
+      !Array.isArray(wall.end) ||
+      wall.end.length < 2 ||
+      !Array.isArray(n.position) ||
+      n.position.length < 1
+    ) {
+      continue
+    }
 
-    const [sx, sz] = wall.start
-    const [ex, ez] = wall.end
+    const sx = Number(wall.start[0])
+    const sz = Number(wall.start[1])
+    const ex = Number(wall.end[0])
+    const ez = Number(wall.end[1])
+    const alongT = Number(n.position[0])
+    if (!Number.isFinite(sx) || !Number.isFinite(sz) || !Number.isFinite(ex) || !Number.isFinite(ez) || !Number.isFinite(alongT)) {
+      continue
+    }
+
     const dx = ex - sx
     const dz = ez - sz
     const len = Math.hypot(dx, dz)
-    if (len < 1e-4) continue
+    if (!Number.isFinite(len) || len < 1e-4) continue
     const ux = dx / len
     const uz = dz / len
     const nx = -uz
     const nz = ux
 
-    const alongT = Number(n.position[0] ?? 0)
     const doorW = Number.isFinite(Number(n.width)) && Number(n.width) > 0.3 ? Number(n.width) : 0.92
     const doorCx = sx + ux * alongT
     const doorCz = sz + uz * alongT
@@ -446,8 +579,10 @@ export function findDoorwayClearanceConflict(
     const projAlong = Math.abs(relX * ux + relZ * uz)
     const projPerp = Math.abs(relX * nx + relZ * nz)
 
-    const alongLimit = doorW * 0.5 + halfExtent + 0.12
-    const perpLimit = 0.92 + halfExtent
+    const halfAlong = (safeW * Math.abs(ux) + safeD * Math.abs(uz)) * 0.5
+    const halfPerp = (safeW * Math.abs(nx) + safeD * Math.abs(nz)) * 0.5
+    const alongLimit = doorW * 0.5 + halfAlong + 0.12
+    const perpLimit = 0.92 + halfPerp
     if (projAlong < alongLimit && projPerp < perpLimit) {
       return {
         doorId: String(n.id ?? 'door'),

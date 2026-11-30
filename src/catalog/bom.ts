@@ -115,11 +115,16 @@ export function buildCatalogBom(
     const roundedPrice = round2(Number.isFinite(entry.unitPriceUsd) && entry.unitPriceUsd >= 0 ? entry.unitPriceUsd : 0)
     const normalizedTrade: CatalogTrade = VALID_TRADE_SET.has(entry.trade) ? entry.trade : 'structural'
     itemCount += entry.quantity
+    const trimmedSku = entry.sku.trim()
+    const trimmedMfr = entry.manufacturer.trim()
+    const trimmedUom = entry.unitOfMeasure.trim()
+    const trimmedCsi = entry.csiDivision.trim()
     const key = [
-      entry.sku.toUpperCase(),
+      trimmedSku.toUpperCase(),
       roundedPrice.toFixed(2),
-      entry.manufacturer.toLowerCase(),
-      entry.unitOfMeasure.toLowerCase(),
+      trimmedMfr.toLowerCase(),
+      trimmedUom.toLowerCase(),
+      trimmedCsi.toLowerCase(),
     ].join('::')
     const existing = buckets.get(key)
     if (existing) {
@@ -130,15 +135,15 @@ export function buildCatalogBom(
       const rooms = new Set<string>()
       if (entry.roomName) rooms.add(entry.roomName)
       buckets.set(key, {
-        sku: entry.sku,
-        manufacturer: entry.manufacturer,
+        sku: trimmedSku,
+        manufacturer: trimmedMfr,
         series: entry.series,
         name: entry.name,
         trade: normalizedTrade,
-        csiDivision: entry.csiDivision,
+        csiDivision: trimmedCsi,
         retailCategory: entry.retailCategory,
         nominalCallout: entry.nominalCallout,
-        unitOfMeasure: entry.unitOfMeasure,
+        unitOfMeasure: trimmedUom,
         quantity: entry.quantity,
         unitPriceUsd: roundedPrice,
         nodeIds: [entry.nodeId],
@@ -149,7 +154,7 @@ export function buildCatalogBom(
 
   for (const node of Object.values(nodes)) {
     if (node.type !== 'catalog:sku-item') continue
-    if (typeof node.quantity === 'number' && Number.isFinite(node.quantity) && node.quantity === 0) {
+    if (typeof node.quantity === 'number' && Number.isFinite(node.quantity) && node.quantity <= 0) {
       continue
     }
     const skuCode = String(node.sku ?? '').trim()
@@ -225,7 +230,9 @@ export function buildCatalogBom(
         : `${node.customRetailChannel?.trim() || 'Supply House'} > ${customRecipe!.category}`,
       nominalCallout: rec
         ? rec.nominalCallout
-        : Array.isArray(node.customDimensionsMm)
+        : Array.isArray(node.customDimensionsMm) &&
+            node.customDimensionsMm.length === 3 &&
+            node.customDimensionsMm.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
           ? `${node.customDimensionsMm.join('×')} mm`
           : customRecipe!.id,
       unitOfMeasure: rec ? rec.unitOfMeasure : (node.customUnitOfMeasure?.trim() || 'ea'),
@@ -236,23 +243,27 @@ export function buildCatalogBom(
     })
   }
 
+  const roundQty = (q: number) => Math.round(q * 1000) / 1000
   const lines: CatalogBomLine[] = [...buckets.values()]
-    .map((b) => ({
-      sku: b.sku,
-      manufacturer: b.manufacturer,
-      series: b.series,
-      name: b.name,
-      trade: b.trade,
-      csiDivision: b.csiDivision,
-      retailCategory: b.retailCategory,
-      nominalCallout: b.nominalCallout,
-      unitOfMeasure: b.unitOfMeasure,
-      quantity: b.quantity,
-      unitPriceUsd: round2(b.unitPriceUsd),
-      extendedUsd: round2(b.quantity * b.unitPriceUsd),
-      nodeIds: b.nodeIds,
-      rooms: [...b.rooms].sort(),
-    }))
+    .map((b) => {
+      const qty = roundQty(b.quantity)
+      return {
+        sku: b.sku,
+        manufacturer: b.manufacturer,
+        series: b.series,
+        name: b.name,
+        trade: b.trade,
+        csiDivision: b.csiDivision,
+        retailCategory: b.retailCategory,
+        nominalCallout: b.nominalCallout,
+        unitOfMeasure: b.unitOfMeasure,
+        quantity: qty,
+        unitPriceUsd: round2(b.unitPriceUsd),
+        extendedUsd: round2(qty * b.unitPriceUsd),
+        nodeIds: b.nodeIds,
+        rooms: [...b.rooms].sort(),
+      }
+    })
     .sort((a, b) => a.csiDivision.localeCompare(b.csiDivision) || a.sku.localeCompare(b.sku))
 
   const subtotalByTradeMap: Record<string, number> = Object.create(null)
@@ -278,7 +289,7 @@ export function buildCatalogBom(
   const uniqueSkuCount = new Set(lines.map((l) => l.sku.toUpperCase())).size
 
   return {
-    itemCount,
+    itemCount: roundQty(itemCount),
     uniqueSkuCount,
     lines,
     subtotalByTrade,
@@ -335,14 +346,22 @@ export function formatCatalogBomCsv(bom: CatalogBomResult): string {
     )
   }
 
-  rows.push(['', '', '', 'Material Subtotal', '', '', '', '', bom.itemCount, '', '', bom.materialSubtotalUsd.toFixed(2), ''].join(','))
+  rows.push(
+    ['', '', '', csvCell('Material Subtotal'), '', '', '', '', csvCell(bom.itemCount), '', '', csvCell(bom.materialSubtotalUsd.toFixed(2)), ''].join(','),
+  )
   if (bom.markupPct > 0) {
-    rows.push(['', '', '', `Markup (${bom.markupPct}%)`, '', '', '', '', '', '', '', bom.markupUsd.toFixed(2), ''].join(','))
+    rows.push(
+      ['', '', '', csvCell(`Markup (${bom.markupPct}%)`), '', '', '', '', '', '', '', csvCell(bom.markupUsd.toFixed(2)), ''].join(','),
+    )
   }
   if (bom.salesTaxPct > 0) {
-    rows.push(['', '', '', `Sales Tax (${bom.salesTaxPct}%)`, '', '', '', '', '', '', '', bom.salesTaxUsd.toFixed(2), ''].join(','))
+    rows.push(
+      ['', '', '', csvCell(`Sales Tax (${bom.salesTaxPct}%)`), '', '', '', '', '', '', '', csvCell(bom.salesTaxUsd.toFixed(2)), ''].join(','),
+    )
   }
-  rows.push(['', '', '', 'Grand Total', '', '', '', '', '', '', '', bom.grandTotalUsd.toFixed(2), ''].join(','))
+  rows.push(
+    ['', '', '', csvCell('Grand Total'), '', '', '', '', '', '', '', csvCell(bom.grandTotalUsd.toFixed(2)), ''].join(','),
+  )
 
   return `${rows.join('\n')}\n`
 }

@@ -3,11 +3,11 @@
 /**
  * Left-rail EditorHostPanel for `krusch:catalog`.
  * Three grounded workflows enforcing real-world procurement discipline:
- * 1. "Catalog (606)": Search & place built-in real-world manufacturer SKUs.
+ * 1. "Catalog (678+)": Search & place built-in real-world manufacturer SKUs.
  * 2. "Add Real SKU": Register any outside brand/part # from any supply house
  *    (Ferguson, Hajoca, Graybar, CED, ABC Supply, Lowe's, Direct Spec Sheet),
  *    forge its verified B-rep .glb via `POST /api/skus/register`, and place it in 3D.
- * 3. "Site-Built (16)": Build custom site-framed assemblies (pergola, deck, stud wall,
+ * 3. "Site-Built": Build custom site-framed assemblies (pergola, deck, stud wall,
  *    fence, railing, stairs, insulated wall) with live raw Material Takeoff preview
  *    that automatically explodes into real purchasable lumber & hardware in the BOM.
  */
@@ -24,12 +24,14 @@ import {
   type CatalogTrade,
   checkForgeBridgeHealth,
   computeSiteBuiltMaterials,
+  estimateRecipeBoundsMm,
   findDoorwayClearanceConflict,
   forgeCustomItemOnBridge,
   getCatalogFacets,
   getRecipeById,
   isSafeAssetBaseUrl,
   isSafeHttpUrl,
+  type RecipeParamSpec,
   registerRealWorldSkuOnBridge,
   resolveDefaultMountElevationM,
   resolveLevelCeilingHeightM,
@@ -40,7 +42,21 @@ import {
   TRADE_LABELS,
 } from '../catalog'
 import { CATALOG_SCHEDULE_VIEW_ID } from '../render'
+import { fmtUsd } from './format'
 import { type CatalogPanelTab, useCatalogUi } from './store'
+
+function resolveSliderStep(spec: RecipeParamSpec, defaultVal?: number): number {
+  if (spec.type === 'integer') return 1
+  const span = spec.max - spec.min
+  const isFractional =
+    !Number.isInteger(spec.min) ||
+    !Number.isInteger(spec.max) ||
+    (typeof defaultVal === 'number' && Number.isFinite(defaultVal) && !Number.isInteger(defaultVal))
+  if (span <= 1) return 0.01
+  if (span <= 20) return 0.1
+  if (isFractional) return 0.1
+  return span > 500 ? 10 : 1
+}
 
 const COMMON_SUPPLY_HOUSES = [
   'Ferguson Plumbing Supply',
@@ -119,17 +135,17 @@ export default function CatalogHostPanel() {
     () => ({ ...(getRecipeById('plumbing-pex-manifold')?.defaultParams ?? {}) }),
   )
 
-  // Site-built assembly state (initialized from persisted `selectedRecipeId` so remounts stay in sync)
-  const initialSiteRecipe = (() => {
+  // Site-built assembly state (lazily initialized from persisted `selectedRecipeId`)
+  const resolveInitialSiteRecipe = () => {
     const cur = getRecipeById(selectedRecipeId)
     if (cur && cur.buildMode === 'site-built') return cur
     return getRecipeById('outdoor-cedar-pergola') ?? searchRecipes({ buildMode: 'site-built' })[0]
-  })()
+  }
   const [siteBuiltName, setSiteBuiltName] = useState<string>(
-    () => `${initialSiteRecipe?.defaultName ?? 'Site-Built Assembly'} (Site-Built)`,
+    () => `${resolveInitialSiteRecipe()?.defaultName ?? 'Site-Built Assembly'} (Site-Built)`,
   )
   const [siteBuiltParams, setSiteBuiltParams] = useState<Record<string, number>>(
-    () => ({ ...(initialSiteRecipe?.defaultParams ?? {}) }),
+    () => ({ ...(resolveInitialSiteRecipe()?.defaultParams ?? {}) }),
   )
 
   const [catalogVersion, setCatalogVersion] = useState<number>(0)
@@ -156,6 +172,9 @@ export default function CatalogHostPanel() {
   }
 
   const switchTab = (tab: CatalogPanelTab) => {
+    if (!isForging) {
+      fetchAbortRef.current?.abort()
+    }
     setForgeStatus(null)
     setForgeError(null)
     setActiveTab(tab)
@@ -193,10 +212,6 @@ export default function CatalogHostPanel() {
     return getRecipeById('outdoor-cedar-pergola') ?? siteBuiltRecipes[0]
   }, [selectedRecipeId, siteBuiltRecipes])
 
-  const mergedRegParams = useMemo(
-    () => (selectedRegRecipe ? { ...selectedRegRecipe.defaultParams, ...regParams } : {}),
-    [selectedRegRecipe, regParams],
-  )
   const mergedSiteParams = useMemo(
     () => (selectedSiteRecipe ? { ...selectedSiteRecipe.defaultParams, ...siteBuiltParams } : {}),
     [selectedSiteRecipe, siteBuiltParams],
@@ -215,6 +230,7 @@ export default function CatalogHostPanel() {
   const activeLevelId = useMemo(() => activeLevelOf(nodes, selectedLevelId), [nodes, selectedLevelId])
   const assetUrlValid = isSafeAssetBaseUrl(assetBaseUrl)
   const bridgeUrlValid = isSafeHttpUrl(forgeBridgeUrl)
+  const placementRotationRad = Number((((Number.isFinite(placeRotDeg) ? placeRotDeg : 0) * Math.PI) / 180).toFixed(4))
 
   const computePlacementCoords = (
     liveNodes: Readonly<Record<string, AnyNode>>,
@@ -229,21 +245,33 @@ export default function CatalogHostPanel() {
     if (Number.isFinite(parsedX) && Number.isFinite(parsedZ)) {
       return [Number(parsedX.toFixed(2)), mountY, Number(parsedZ.toFixed(2))]
     }
-    // Auto-grid fallback: nudge past any doorway swing zone so auto-placed SKUs never block doors
-    const count = Object.values(liveNodes).filter((n) => String(n.type) === 'catalog:sku-item').length
+    // Auto-grid fallback: scope item count to target level and nudge past doorway swings with rotated bounds
+    const count = Object.values(liveNodes).filter(
+      (n) => String(n.type) === 'catalog:sku-item' && (!levelId || n.parentId === levelId),
+    ).length
     const wM = boundsMeters?.[0] ?? 0.6
     const dM = boundsMeters?.[2] ?? 0.6
+    const cos = Math.abs(Math.cos(placementRotationRad))
+    const sin = Math.abs(Math.sin(placementRotationRad))
+    const rotWM = wM * cos + dM * sin
+    const rotDM = wM * sin + dM * cos
+    const hasFixedX = Number.isFinite(parsedX)
+    const hasFixedZ = Number.isFinite(parsedZ)
     for (let attempt = 0; attempt < 18; attempt++) {
       const idx = count + attempt
-      const candX = Number.isFinite(parsedX) ? Number(parsedX.toFixed(2)) : Number((((idx % 6) - 2.5) * 1.4).toFixed(2))
-      const candZ = Number.isFinite(parsedZ) ? Number(parsedZ.toFixed(2)) : Number((Math.floor(idx / 6) * 1.4).toFixed(2))
+      const candX = hasFixedX
+        ? Number(parsedX.toFixed(2))
+        : Number((((hasFixedZ ? attempt : idx % 6) - 2.5) * 1.4).toFixed(2))
+      const candZ = hasFixedZ
+        ? Number(parsedZ.toFixed(2))
+        : Number(((hasFixedX ? Math.floor(count / 6) + attempt : Math.floor(idx / 6)) * 1.4).toFixed(2))
       const conflict = findDoorwayClearanceConflict(
         liveNodes as Record<string, Record<string, unknown>>,
         levelId,
         candX,
         candZ,
-        wM,
-        dM,
+        rotWM,
+        rotDM,
         mountY,
       )
       if (!conflict) return [candX, mountY, candZ]
@@ -251,9 +279,9 @@ export default function CatalogHostPanel() {
     const autoX = Number((((count % 6) - 2.5) * 1.4).toFixed(2))
     const autoZ = Number((Math.floor(count / 6) * 1.4).toFixed(2))
     return [
-      Number.isFinite(parsedX) ? Number(parsedX.toFixed(2)) : autoX,
+      hasFixedX ? Number(parsedX.toFixed(2)) : autoX,
       mountY,
-      Number.isFinite(parsedZ) ? Number(parsedZ.toFixed(2)) : autoZ,
+      hasFixedZ ? Number(parsedZ.toFixed(2)) : autoZ,
     ]
   }
 
@@ -268,8 +296,6 @@ export default function CatalogHostPanel() {
       )
     })
   }
-
-  const placementRotationRad = Number((((Number.isFinite(placeRotDeg) ? placeRotDeg : 0) * Math.PI) / 180).toFixed(4))
 
   const handleFocusCoords = () => {
     const x = placeX.trim() !== '' && Number.isFinite(Number(placeX)) ? Number(placeX) : 0
@@ -295,7 +321,10 @@ export default function CatalogHostPanel() {
   const handlePlace = (skuRec: CatalogSkuRecord) => {
     const liveNodes = useScene.getState().nodes
     const levelId = activeLevelOf(liveNodes, useViewer.getState().selection.levelId)
-    if (!levelId) return
+    if (!levelId) {
+      setForgeError('Create or select a building level before placing catalog items.')
+      return
+    }
     if (assetBaseUrl.trim() && !assetUrlValid) {
       setForgeError('Enter a valid Asset Base URL (/assets/skus/ or http(s)://...) before placing.')
       return
@@ -319,7 +348,7 @@ export default function CatalogHostPanel() {
       )
       commitCreatedNodes(res.changes.create)
       const warning = (res.result as { doorwayWarning?: string }).doorwayWarning
-      if (warning) setForgeStatus(`Placed ${skuRec.sku} — ${warning}`)
+      setForgeStatus(warning ? `Placed ${skuRec.sku} — ${warning}` : null)
     } catch (err) {
       setForgeError(err instanceof Error ? err.message : String(err))
     }
@@ -336,9 +365,10 @@ export default function CatalogHostPanel() {
     const signal = startAbortableRequest()
     setForgeStatus('Checking Forge Bridge...')
     const health = await checkForgeBridgeHealth(forgeBridgeUrl, fetch, signal)
-    if (!mountedRef.current || signal.aborted) return
+    if (!mountedRef.current || signal.aborted || fetchAbortRef.current?.signal !== signal) return
     if (health.ok) {
-      setForgeStatus(`Bridge online (${health.recipesCount ?? 90} templates · ${health.customForgedCount ?? 0} cached)`)
+      const totalTemplates = health.recipesCount ?? allManufacturedCount + siteBuiltRecipes.length
+      setForgeStatus(`Bridge online (${totalTemplates} templates · ${health.customForgedCount ?? 0} cached)`)
     } else {
       setForgeStatus(null)
       setForgeError(`Bridge offline (${health.error ?? 'unreachable'}). Start with "npm run serve" in solidcraft-glb-forge.`)
@@ -346,7 +376,11 @@ export default function CatalogHostPanel() {
   }
 
   const handleRegisterAndPlaceRealSku = async (useBridge: boolean) => {
-    if (isForging || !activeLevelId || !selectedRegRecipe) return
+    if (isForging || !selectedRegRecipe) return
+    if (!activeLevelId) {
+      setForgeError('Create or select a building level before placing catalog items.')
+      return
+    }
     setForgeError(null)
     setForgeStatus(null)
 
@@ -376,6 +410,7 @@ export default function CatalogHostPanel() {
     let canonicalChannel = regChannel.trim()
     let canonicalName = regName.trim() || `${canonicalBrand} ${canonicalSku}`
     let canonicalCsi = regCsi.trim() || '00 00 00'
+    let bridgeStatusPrefix: string | null = null
 
     if (useBridge) {
       if (!bridgeUrlValid) {
@@ -405,7 +440,11 @@ export default function CatalogHostPanel() {
         )
         if (!mountedRef.current || signal.aborted) return
         customModelUrl = res.modelUrl
-        if (Array.isArray(res.dimensionsMm) && res.dimensionsMm.length === 3) {
+        if (
+          Array.isArray(res.dimensionsMm) &&
+          res.dimensionsMm.length === 3 &&
+          res.dimensionsMm.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0)
+        ) {
           customDimensionsMm = [res.dimensionsMm[0], res.dimensionsMm[1], res.dimensionsMm[2]]
         }
         canonicalSku = res.record.sku
@@ -414,14 +453,12 @@ export default function CatalogHostPanel() {
         canonicalName = res.record.name
         canonicalCsi = res.record.csiDivision
         setCatalogVersion((v) => v + 1)
-        setForgeStatus(
-          `Saved real SKU ${res.record.sku} (${res.record.manufacturer} via ${res.record.retailChannel}, ${res.kb} KB · ${res.triangles} tris)`,
-        )
+        bridgeStatusPrefix = `Saved real SKU ${res.record.sku} (${res.record.manufacturer} via ${res.record.retailChannel}, ${res.kb} KB · ${res.triangles} tris)`
+        setForgeStatus(bridgeStatusPrefix)
       } catch (err) {
         if (!mountedRef.current || signal.aborted) return
         setForgeError(err instanceof Error ? err.message : String(err))
         setForgeStatus(null)
-        setIsForging(false)
         return
       } finally {
         if (mountedRef.current && fetchAbortRef.current?.signal === signal) setIsForging(false)
@@ -431,7 +468,12 @@ export default function CatalogHostPanel() {
     try {
       const liveNodes = useScene.getState().nodes
       const levelId = activeLevelOf(liveNodes, useViewer.getState().selection.levelId)
-      if (!levelId) return
+      if (!levelId) {
+        setForgeError('Create or select a building level before placing catalog items.')
+        return
+      }
+      const dimsMm = customDimensionsMm ?? estimateRecipeBoundsMm(selectedRegRecipe, paramsToSend)
+      const dimsM: readonly [number, number, number] = [dimsMm[0] / 1000, dimsMm[1] / 1000, dimsMm[2] / 1000]
       const placed = catalogAgentOperations.catalog_register_real_sku(
         liveNodes as unknown as Parameters<typeof catalogAgentOperations.catalog_register_real_sku>[0],
         {
@@ -447,7 +489,7 @@ export default function CatalogHostPanel() {
           customModelUrl,
           customDimensionsMm,
           levelId,
-          position: computePlacementCoords(liveNodes, levelId, selectedRegRecipe.id),
+          position: computePlacementCoords(liveNodes, levelId, selectedRegRecipe.id, dimsM),
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,
@@ -456,22 +498,29 @@ export default function CatalogHostPanel() {
       )
       commitCreatedNodes(placed.changes.create)
       setCatalogVersion((v) => v + 1)
-      if (!useBridge) {
-        setForgeStatus(`Placed grounded SKU ${placed.result.sku} (${placed.result.manufacturer} via ${placed.result.retailChannel})`)
-      }
+      const warning = placed.result.doorwayWarning
+      const baseMsg =
+        bridgeStatusPrefix ??
+        `Placed grounded SKU ${placed.result.sku} (${placed.result.manufacturer} via ${placed.result.retailChannel})`
+      setForgeStatus(warning ? `${baseMsg} — ${warning}` : baseMsg)
     } catch (err) {
       setForgeError(err instanceof Error ? err.message : String(err))
     }
   }
 
   const handleBuildSiteAssembly = async (useBridge: boolean) => {
-    if (isForging || !activeLevelId || !selectedSiteRecipe) return
+    if (isForging || !selectedSiteRecipe) return
+    if (!activeLevelId) {
+      setForgeError('Create or select a building level before placing catalog items.')
+      return
+    }
     setForgeError(null)
     setForgeStatus(null)
     const paramsToSend = { ...selectedSiteRecipe.defaultParams, ...siteBuiltParams }
     const takeoffSnap = computeSiteBuiltMaterials(selectedSiteRecipe.id, paramsToSend, 1)
     let customModelUrl: string | undefined
     let customDimensionsMm: [number, number, number] | undefined
+    let bridgeStatusPrefix: string | null = null
 
     if (useBridge) {
       if (!bridgeUrlValid) {
@@ -494,17 +543,19 @@ export default function CatalogHostPanel() {
         )
         if (!mountedRef.current || signal.aborted) return
         customModelUrl = forged.modelUrl
-        if (Array.isArray(forged.dimensionsMm) && forged.dimensionsMm.length === 3) {
+        if (
+          Array.isArray(forged.dimensionsMm) &&
+          forged.dimensionsMm.length === 3 &&
+          forged.dimensionsMm.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0)
+        ) {
           customDimensionsMm = [forged.dimensionsMm[0], forged.dimensionsMm[1], forged.dimensionsMm[2]]
         }
-        setForgeStatus(
-          `${forged.cached ? 'Cached' : 'Built'} ${forged.slug} (${forged.kb} KB · ${forged.triangles} tris) + ${takeoffSnap.lines.length} raw material lines ($${takeoffSnap.totalMaterialUsd.toFixed(2)})`,
-        )
+        bridgeStatusPrefix = `${forged.cached ? 'Cached' : 'Built'} ${forged.slug} (${forged.kb} KB · ${forged.triangles} tris) + ${takeoffSnap.lines.length} raw material lines (${fmtUsd(takeoffSnap.totalMaterialUsd)})`
+        setForgeStatus(bridgeStatusPrefix)
       } catch (err) {
         if (!mountedRef.current || signal.aborted) return
         setForgeError(err instanceof Error ? err.message : String(err))
         setForgeStatus(null)
-        setIsForging(false)
         return
       } finally {
         if (mountedRef.current && fetchAbortRef.current?.signal === signal) setIsForging(false)
@@ -514,7 +565,12 @@ export default function CatalogHostPanel() {
     try {
       const liveNodes = useScene.getState().nodes
       const levelId = activeLevelOf(liveNodes, useViewer.getState().selection.levelId)
-      if (!levelId) return
+      if (!levelId) {
+        setForgeError('Create or select a building level before placing catalog items.')
+        return
+      }
+      const dimsMm = customDimensionsMm ?? estimateRecipeBoundsMm(selectedSiteRecipe, paramsToSend)
+      const dimsM: readonly [number, number, number] = [dimsMm[0] / 1000, dimsMm[1] / 1000, dimsMm[2] / 1000]
       const res = catalogAgentOperations.catalog_forge_custom_item(
         liveNodes as unknown as Parameters<typeof catalogAgentOperations.catalog_forge_custom_item>[0],
         {
@@ -524,7 +580,7 @@ export default function CatalogHostPanel() {
           customModelUrl,
           customDimensionsMm,
           levelId,
-          position: computePlacementCoords(liveNodes, levelId, selectedSiteRecipe.id),
+          position: computePlacementCoords(liveNodes, levelId, selectedSiteRecipe.id, dimsM),
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,
@@ -532,11 +588,11 @@ export default function CatalogHostPanel() {
         { activeLevelId: levelId } as Parameters<typeof catalogAgentOperations.catalog_forge_custom_item>[2],
       )
       commitCreatedNodes(res.changes.create)
-      if (!useBridge) {
-        setForgeStatus(
-          `Placed site-built ${selectedSiteRecipe.id} (${res.result.materialTakeoff?.lines.length ?? 0} material lines -> BOM)`,
-        )
-      }
+      const warning = res.result.doorwayWarning
+      const baseMsg =
+        bridgeStatusPrefix ??
+        `Placed site-built ${selectedSiteRecipe.id} (${res.result.materialTakeoff?.lines.length ?? 0} material lines -> BOM)`
+      setForgeStatus(warning ? `${baseMsg} — ${warning}` : baseMsg)
     } catch (err) {
       setForgeError(err instanceof Error ? err.message : String(err))
     }
@@ -699,7 +755,7 @@ export default function CatalogHostPanel() {
               onChange={(e) => setActiveTrade(e.target.value as CatalogTrade | '')}
               style={inputStyle}
             >
-              <option value="">All Trades (9)</option>
+              <option value="">All Trades ({CATALOG_TRADES.length})</option>
               {CATALOG_TRADES.map((t) => (
                 <option key={t} value={t}>
                   {TRADE_LABELS[t]} ({facets.byTrade[t] ?? 0})
@@ -769,7 +825,7 @@ export default function CatalogHostPanel() {
                     {skuRec.sku}
                   </span>
                   <span style={{ fontWeight: 700, fontSize: 11, color: '#4ade80' }}>
-                    ${skuRec.estUnitPriceUsd}/{skuRec.unitOfMeasure}
+                    {fmtUsd(skuRec.estUnitPriceUsd)}/{skuRec.unitOfMeasure}
                   </span>
                 </div>
                 <div style={{ fontSize: 11.5, fontWeight: 600, lineHeight: 1.25 }}>{skuRec.name}</div>
@@ -820,6 +876,7 @@ export default function CatalogHostPanel() {
             />
             <button
               type="button"
+              disabled={!bridgeUrlValid || isForging}
               onClick={handleProbeBridge}
               style={{
                 padding: '6px 8px',
@@ -829,7 +886,8 @@ export default function CatalogHostPanel() {
                 color: 'inherit',
                 fontSize: 11,
                 fontWeight: 600,
-                cursor: 'pointer',
+                cursor: bridgeUrlValid && !isForging ? 'pointer' : 'not-allowed',
+                opacity: bridgeUrlValid && !isForging ? 1 : 0.5,
               }}
             >
               Test
@@ -899,7 +957,10 @@ export default function CatalogHostPanel() {
             value={regSpecUrl}
             onChange={(e) => setRegSpecUrl(e.target.value)}
             placeholder="Spec Sheet / Product URL (optional)"
-            style={inputStyle}
+            style={{
+              ...inputStyle,
+              borderColor: !regSpecUrl.trim() || isSafeHttpUrl(regSpecUrl) ? undefined : '#f87171',
+            }}
           />
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
@@ -908,16 +969,20 @@ export default function CatalogHostPanel() {
               onChange={(e) => {
                 const t = e.target.value
                 setRegTradeFilter(t)
+                setForgeError(null)
                 const list = searchRecipes({ buildMode: 'manufactured', trade: t || undefined })
                 const next = list[0]
                 if (next) {
                   setRegRecipeId(next.id)
                   setRegParams({ ...next.defaultParams })
+                } else {
+                  setRegRecipeId('')
+                  setRegParams({})
                 }
               }}
               style={inputStyle}
             >
-              <option value="">All Trades</option>
+              <option value="">All Trades ({CATALOG_TRADES.length})</option>
               {CATALOG_TRADES.map((t) => (
                 <option key={t} value={t}>
                   {TRADE_LABELS[t]}
@@ -930,6 +995,7 @@ export default function CatalogHostPanel() {
               onChange={(e) => {
                 const id = e.target.value
                 setRegRecipeId(id)
+                setForgeError(null)
                 const next = getRecipeById(id)
                 if (next) setRegParams({ ...next.defaultParams })
               }}
@@ -958,15 +1024,16 @@ export default function CatalogHostPanel() {
               }}
             >
               {Object.entries(selectedRegRecipe.parameterSchema).map(([key, spec]) => {
-                const val = regParams[key] ?? selectedRegRecipe.defaultParams[key] ?? spec.min
-                const step = spec.type === 'integer' ? 1 : spec.max - spec.min > 500 ? 10 : 1
+                const defVal = selectedRegRecipe.defaultParams[key]
+                const val = regParams[key] ?? defVal ?? spec.min
+                const step = resolveSliderStep(spec, defVal)
                 return (
                   <label key={key} style={{ display: 'flex', flexDirection: 'column', gap: 1, fontSize: 10.5 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ fontFamily: 'ui-monospace, monospace' }}>{key}</span>
                       <span>
                         {val}
-                        {spec.unit ? ` ${spec.unit}` : ''}
+                        {spec.unit ? ` ${spec.unit}` : ''} ({spec.min}-{spec.max})
                       </span>
                     </div>
                     <input
@@ -986,7 +1053,7 @@ export default function CatalogHostPanel() {
           <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6 }}>
             <button
               type="button"
-              disabled={!activeLevelId || isForging}
+              disabled={!activeLevelId || isForging || !selectedRegRecipe || !bridgeUrlValid}
               onClick={() => handleRegisterAndPlaceRealSku(true)}
               style={{
                 padding: '7px 8px',
@@ -996,15 +1063,15 @@ export default function CatalogHostPanel() {
                 color: 'inherit',
                 fontSize: 11.5,
                 fontWeight: 700,
-                cursor: activeLevelId && !isForging ? 'pointer' : 'not-allowed',
-                opacity: activeLevelId && !isForging ? 1 : 0.5,
+                cursor: activeLevelId && !isForging && selectedRegRecipe && bridgeUrlValid ? 'pointer' : 'not-allowed',
+                opacity: activeLevelId && !isForging && selectedRegRecipe && bridgeUrlValid ? 1 : 0.5,
               }}
             >
               {isForging ? 'Saving & Forging...' : 'Save SKU, Forge & Place'}
             </button>
             <button
               type="button"
-              disabled={!activeLevelId || isForging}
+              disabled={!activeLevelId || isForging || !selectedRegRecipe}
               onClick={() => handleRegisterAndPlaceRealSku(false)}
               style={{
                 padding: '7px 8px',
@@ -1014,7 +1081,8 @@ export default function CatalogHostPanel() {
                 color: 'inherit',
                 fontSize: 11,
                 fontWeight: 600,
-                cursor: activeLevelId && !isForging ? 'pointer' : 'not-allowed',
+                cursor: activeLevelId && !isForging && selectedRegRecipe ? 'pointer' : 'not-allowed',
+                opacity: activeLevelId && !isForging && selectedRegRecipe ? 1 : 0.5,
               }}
             >
               Proxy
@@ -1039,6 +1107,7 @@ export default function CatalogHostPanel() {
             />
             <button
               type="button"
+              disabled={!bridgeUrlValid || isForging}
               onClick={handleProbeBridge}
               style={{
                 padding: '6px 8px',
@@ -1048,7 +1117,8 @@ export default function CatalogHostPanel() {
                 color: 'inherit',
                 fontSize: 11,
                 fontWeight: 600,
-                cursor: 'pointer',
+                cursor: bridgeUrlValid && !isForging ? 'pointer' : 'not-allowed',
+                opacity: bridgeUrlValid && !isForging ? 1 : 0.5,
               }}
             >
               Test
@@ -1100,8 +1170,9 @@ export default function CatalogHostPanel() {
                 }}
               >
                 {Object.entries(selectedSiteRecipe.parameterSchema).map(([key, spec]) => {
-                  const val = siteBuiltParams[key] ?? selectedSiteRecipe.defaultParams[key] ?? spec.min
-                  const step = spec.type === 'integer' ? 1 : spec.max - spec.min > 500 ? 10 : 1
+                  const defVal = selectedSiteRecipe.defaultParams[key]
+                  const val = siteBuiltParams[key] ?? defVal ?? spec.min
+                  const step = resolveSliderStep(spec, defVal)
                   return (
                     <label key={key} style={{ display: 'flex', flexDirection: 'column', gap: 1, fontSize: 10.5 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -1146,14 +1217,14 @@ export default function CatalogHostPanel() {
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
                     <span>Raw Materials Takeoff ({liveSiteTakeoff.lines.length} SKUs)</span>
-                    <span style={{ color: '#4ade80' }}>${liveSiteTakeoff.totalMaterialUsd.toFixed(2)}</span>
+                    <span style={{ color: '#4ade80' }}>{fmtUsd(liveSiteTakeoff.totalMaterialUsd)}</span>
                   </div>
                   {liveSiteTakeoff.lines.map((m, idx) => (
                     <div key={`${m.sku}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', opacity: 0.85, gap: 6 }}>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {m.quantity} {m.unitOfMeasure} × {m.name}
                       </span>
-                      <span style={{ whiteSpace: 'nowrap' }}>${m.extendedUsd.toFixed(2)}</span>
+                      <span style={{ whiteSpace: 'nowrap' }}>{fmtUsd(m.extendedUsd)}</span>
                     </div>
                   ))}
                 </div>
@@ -1162,7 +1233,7 @@ export default function CatalogHostPanel() {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6 }}>
                 <button
                   type="button"
-                  disabled={!activeLevelId || isForging}
+                  disabled={!activeLevelId || isForging || !bridgeUrlValid}
                   onClick={() => handleBuildSiteAssembly(true)}
                   style={{
                     padding: '7px 10px',
@@ -1172,8 +1243,8 @@ export default function CatalogHostPanel() {
                     color: 'inherit',
                     fontSize: 11.5,
                     fontWeight: 700,
-                    cursor: activeLevelId && !isForging ? 'pointer' : 'not-allowed',
-                    opacity: activeLevelId && !isForging ? 1 : 0.5,
+                    cursor: activeLevelId && !isForging && bridgeUrlValid ? 'pointer' : 'not-allowed',
+                    opacity: activeLevelId && !isForging && bridgeUrlValid ? 1 : 0.5,
                   }}
                 >
                   {isForging ? 'Building B-Rep...' : 'Build & Place in 3D'}
@@ -1191,6 +1262,7 @@ export default function CatalogHostPanel() {
                     fontSize: 11,
                     fontWeight: 600,
                     cursor: activeLevelId && !isForging ? 'pointer' : 'not-allowed',
+                    opacity: activeLevelId && !isForging ? 1 : 0.5,
                   }}
                 >
                   Proxy

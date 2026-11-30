@@ -3,7 +3,7 @@
  *
  * Exports the full Pascal Plugin API v1 surface:
  * - `catalogPlugin`: Core `Plugin` manifest (`apiVersion: 1`, `catalog:sku-item` + InspectorExtension)
- * - `catalogHostPanel`: Left-rail `EditorHostPanel` (searchable 606-SKU Home Depot & Pro browser)
+ * - `catalogHostPanel`: Left-rail `EditorHostPanel` (searchable 678-SKU Home Depot & Pro browser)
  * - `catalogScheduleView`: Full-pane `EditorHostView` (Multi-Trade Real-SKU Procurement BOM + CSV)
  * - `catalogChatExtension`: `PluginChatExtension` (`/` actions + lazy tool result cards)
  */
@@ -41,7 +41,7 @@ export const catalogHostPanel: EditorHostPanel = {
   id: `${CATALOG_PLUGIN_ID}:panel`,
   pluginId: CATALOG_PLUGIN_ID,
   label: 'SKU Catalog',
-  summary: '606+ real-world manufacturer & Home Depot 3D B-rep SKUs across 9 trades and 108 brands.',
+  summary: '678+ real-world manufacturer & Home Depot 3D B-rep SKUs across 9 trades and 115 brands.',
   description:
     'Search and place grounded manufacturer building products (Andersen, JELD-WEN, Clopay, Hampton Bay, Kohler, Trex, Halo, Tesla, James Hardie, Owens Corning, Simpson Strong-Tie, Square D, Charlotte Pipe) backed by SolidCraft B-rep .glb assets, live size/brand swapping, and CSI-coded procurement BOMs.',
   category: 'Catalog & Procurement',
@@ -82,7 +82,7 @@ export const catalogChatExtension: PluginChatExtension = {
     {
       id: 'catalog-search-place',
       label: 'Place Real-World SKU',
-      hint: 'Search 606 verified manufacturer SKUs across 9 trades and place one into the 3D scene',
+      hint: 'Search 678+ verified manufacturer SKUs across 9 trades and place one into the 3D scene',
       prompt: 'Search the real-world SKU catalog with catalog_search_skus and place the requested building product via catalog_place_sku.',
     },
     {

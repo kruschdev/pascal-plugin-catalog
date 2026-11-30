@@ -41,8 +41,8 @@ interface CatalogUiState {
   setSalesTaxPct: (v: number) => void
 }
 
-function clampPct(v: number): number {
-  return typeof v === 'number' && Number.isFinite(v) ? Math.min(200, Math.max(0, v)) : 0
+function clampPct(v: number, max = 200): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0
 }
 
 export const useCatalogUi = create<CatalogUiState>((set) => ({
@@ -92,6 +92,6 @@ export const useCatalogUi = create<CatalogUiState>((set) => ({
   setPlaceX: (placeX) => set({ placeX }),
   setPlaceZ: (placeZ) => set({ placeZ }),
   setPlaceRotDeg: (placeRotDeg) => set({ placeRotDeg: Number.isFinite(placeRotDeg) ? placeRotDeg : 0 }),
-  setMarkupPct: (markupPct) => set({ markupPct: clampPct(markupPct) }),
-  setSalesTaxPct: (salesTaxPct) => set({ salesTaxPct: clampPct(salesTaxPct) }),
+  setMarkupPct: (markupPct) => set({ markupPct: clampPct(markupPct, 200) }),
+  setSalesTaxPct: (salesTaxPct) => set({ salesTaxPct: clampPct(salesTaxPct, 30) }),
 }))

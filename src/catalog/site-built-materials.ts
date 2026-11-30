@@ -2,7 +2,7 @@
  * Deterministic Parametric Material Takeoff Engine for Site-Built Assemblies.
  *
  * Enforces the grounding rule:
- * - Manufactured products (74 recipes) MUST trace to a real Brand + SKU/MPN + Supply House.
+ * - Manufactured products (85 recipes) MUST trace to a real Brand + SKU/MPN + Supply House.
  * - Site-built assemblies (16 recipes) are built on site from raw building materials and
  *   automatically explode into real purchasable lumber, concrete, sheathing, insulation,
  *   drywall, stone, structural steel, Simpson hardware, and fastener SKUs in the BOM.

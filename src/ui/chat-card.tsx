@@ -5,11 +5,7 @@
  */
 
 import type { ChatToolCardProps } from '@pascal-app/editor'
-
-function fmtUsd(val: unknown): string {
-  const n = typeof val === 'number' && Number.isFinite(val) ? val : 0
-  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-}
+import { fmtUsd } from './format'
 
 function safeFinite(val: unknown): number | null {
   return typeof val === 'number' && Number.isFinite(val) ? val : null

@@ -1,12 +1,13 @@
 /**
  * Syncs the compact verified SKU manifest from `../solidcraft-glb-forge/out/skus/catalog.json`
- * into `src/catalog/sku-manifest.ts` and all 90 parametric recipe schemas into
+ * into `src/catalog/sku-manifest.ts` and all verified parametric recipe schemas into
  * `src/catalog/recipes-manifest.ts` so `@kruschdev/pascal-plugin-catalog/catalog` ships
  * lightweight typed metadata (zero `.glb` binaries bloated into npm).
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isSafeAssetBaseUrl, isSafeHttpUrl } from '../src/catalog/search'
 import { getRecipeBuildMode } from '../src/catalog/site-built-materials'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -39,8 +40,23 @@ const verified = (raw.items || [])
       throw new Error(`Invalid or duplicate SKU "${sku}" in ${srcCatalog}`)
     }
     seenSkus.add(sku.toLowerCase())
-    if (!Array.isArray(it.dimensionsMm) || it.dimensionsMm.length !== 3) {
-      throw new Error(`SKU "${sku}" is missing valid 3-element dimensionsMm`)
+    if (
+      !Array.isArray(it.dimensionsMm) ||
+      it.dimensionsMm.length !== 3 ||
+      !it.dimensionsMm.every((d: unknown) => typeof d === 'number' && Number.isFinite(d) && d > 0)
+    ) {
+      throw new Error(`SKU "${sku}" is missing valid 3-element positive finite dimensionsMm`)
+    }
+    if (typeof it.estUnitPriceUsd !== 'number' || !Number.isFinite(it.estUnitPriceUsd) || it.estUnitPriceUsd < 0) {
+      throw new Error(`SKU "${sku}" has invalid estUnitPriceUsd (${String(it.estUnitPriceUsd)})`)
+    }
+    const modelPath = String(it.modelPath ?? '').trim()
+    if (!modelPath || !isSafeAssetBaseUrl(modelPath) || modelPath.startsWith('http://') || modelPath.startsWith('https://')) {
+      throw new Error(`SKU "${sku}" has unsafe modelPath "${modelPath}"`)
+    }
+    const spec = typeof it.specUrl === 'string' ? it.specUrl.trim() : ''
+    if (spec && !isSafeHttpUrl(spec)) {
+      throw new Error(`SKU "${sku}" has unsafe specUrl "${spec}"`)
     }
     return {
       sku,
@@ -56,14 +72,14 @@ const verified = (raw.items || [])
       csiDivision: it.csiDivision,
       nominalCallout: it.nominalCallout,
       ...(it.pascalSkuId ? { pascalSkuId: it.pascalSkuId } : {}),
-      ...(it.specUrl ? { specUrl: it.specUrl } : {}),
+      ...(spec ? { specUrl: spec } : {}),
       unitOfMeasure: it.unitOfMeasure,
       estUnitPriceUsd: it.estUnitPriceUsd,
       ...(it.dimensionsImperial ? { dimensionsImperial: it.dimensionsImperial } : {}),
       dimensionsMm: it.dimensionsMm,
       glbBytes: it.glbBytes,
       triangles: it.triangles,
-      modelPath: it.modelPath,
+      modelPath,
     }
   })
   .sort((a: { sku: string }, b: { sku: string }) => a.sku.localeCompare(b.sku))
@@ -99,7 +115,7 @@ const recipeItems = listRecipes()
       defaultChordMm: r.defaultChordMm ?? 0.6,
       parameterSchema: r.parameterSchema,
       defaultName: v0?.name || r.id,
-      defaultParams: v0?.params && Object.keys(v0.params).length > 0 ? v0.params : fallbackParams,
+      defaultParams: { ...fallbackParams, ...(v0?.params ?? {}) },
     }
   })
   .sort((a, b) => a.id.localeCompare(b.id))

@@ -8,21 +8,26 @@ import { z } from 'zod'
 import { CATALOG_TRADES } from './catalog/types'
 
 const TradeEnum = z.enum(CATALOG_TRADES)
-const Vec3 = z.tuple([z.number(), z.number(), z.number()])
+const Vec3 = z.tuple([z.number().finite(), z.number().finite(), z.number().finite()])
+const PositiveVec3 = z.tuple([
+  z.number().finite().positive(),
+  z.number().finite().positive(),
+  z.number().finite().positive(),
+])
 
 export const catalogAgentTools: PluginAgentTools = {
   pluginId: 'krusch:catalog',
   apiVersion: 1,
   version: '0.1.0',
   instructions:
-    'Real-World Manufacturer & Supply-House 3D B-Rep SKU Catalog + Site-Built Material Takeoff plugin covering 606+ verified building products across 9 trades and 108 real brands, plus 90 parametric B-rep CAD templates split cleanly into 74 manufactured templates (strictly grounded to real Brand + SKU/MPN + Supply House) and 16 site-built assemblies (which automatically explode into real purchasable lumber, concrete, sheathing, insulation, Simpson hardware, and fastener materials in the BOM).',
+    'Real-World Manufacturer & Supply-House 3D B-Rep SKU Catalog + Site-Built Material Takeoff plugin covering 678+ verified building products across 9 trades and 115 real brands, plus 101 parametric B-rep CAD templates split cleanly into 85 manufactured templates (strictly grounded to real Brand + SKU/MPN + Supply House) and 16 site-built assemblies (which automatically explode into real purchasable lumber, concrete, sheathing, insulation, Simpson hardware, and fastener materials in the BOM).',
   skills: [
     {
       name: 'real-sku-placement-and-bom',
       summary: 'Ground every manufactured 3D item in a real-world SKU from any supplier (Home Depot, Ferguson, Graybar, Hajoca, ABC Supply, etc.), and explode site-built assemblies into real raw building materials in the BOM',
       body: [
         '1. Use `catalog_search_skus` to look up built-in manufacturer SKUs by trade, brand, callout, CSI division, or `pascalSkuId`.',
-        '2. Use `catalog_place_sku` to place a built-in SKU at `[x, y, z]` meters on any building level.',
+        '2. Use `catalog_place_sku` to place a built-in SKU at `[x, y, z]` meters on any building level (omit `position` to auto-resolve ceiling/wall/sill elevation).',
         '3. Need a product from a plumbing supply house (Ferguson, Hajoca), electrical distributor (Graybar, CED), or another brand? Use `catalog_register_real_sku` with the real Brand, SKU/MPN, Supplier, Unit Price, and spec dimensions.',
         '4. Need a site-built structure (pergola, deck, stud wall, fence, railing, stairs, insulated wall)? Use `catalog_list_recipes` (`buildMode: "site-built"`) and `catalog_forge_custom_item` — its BOM automatically explodes into real raw material quantities and pricing.',
         '5. Use `catalog_schedule_bom` to roll up all manufactured SKUs and exploded site-built raw materials by trade and CSI MasterFormat division with formula-safe CSV export.',
@@ -34,7 +39,7 @@ export const catalogAgentTools: PluginAgentTools = {
       name: 'catalog_search_skus',
       title: 'Search real-world manufacturer & Home Depot SKUs',
       description:
-        'Search the 606+ verified B-rep SKU catalog by keyword, trade, manufacturer, Home Depot department, CSI prefix, `pascalSkuId`, or maximum unit price.',
+        'Search the 678+ verified B-rep SKU catalog by keyword, trade, manufacturer, Home Depot department, CSI prefix, `pascalSkuId`, or maximum unit price.',
       runsIn: 'operation',
       input: {
         query: z.string().optional(),
@@ -44,7 +49,7 @@ export const catalogAgentTools: PluginAgentTools = {
         recipeId: z.string().optional(),
         csiPrefix: z.string().optional(),
         pascalSkuId: z.string().optional(),
-        maxPriceUsd: z.number().min(0).optional(),
+        maxPriceUsd: z.number().finite().min(0).optional(),
         limit: z.number().int().min(1).max(100).default(20),
       },
     },
@@ -52,17 +57,17 @@ export const catalogAgentTools: PluginAgentTools = {
       name: 'catalog_place_sku',
       title: 'Place a real-world manufacturer SKU into the 3D scene',
       description:
-        'Create a grounded `catalog:sku-item` node backed by a verified real-world SKU code (e.g. `AND-400-TW3050`, `CLO-GD40-1607`, `HB-B36-SHK`, `TSL-WC-GEN3-48A`).',
+        'Create a grounded `catalog:sku-item` node backed by a verified real-world SKU code (e.g. `AND-400-TW3050`, `CLO-GD40-1607`, `HB-B36-SHK`, `TSL-WC-GEN3-48A`). Omit `position` to auto-resolve ceiling/wall mount elevation.',
       runsIn: 'operation',
       input: {
         sku: z.string().min(3),
         levelId: z.string().optional(),
-        position: Vec3.default([0, 0, 0]),
-        rotation: z.number().default(0),
+        position: Vec3.optional(),
+        rotation: z.number().finite().default(0),
         quantity: z.number().int().min(1).max(500).default(1),
         roomName: z.string().default('Unassigned'),
         name: z.string().optional(),
-        unitPriceOverrideUsd: z.number().min(0).optional(),
+        unitPriceOverrideUsd: z.number().finite().min(0).optional(),
         assetBaseUrlOverride: z.string().optional(),
         notes: z.string().default(''),
       },
@@ -71,13 +76,14 @@ export const catalogAgentTools: PluginAgentTools = {
       name: 'catalog_swap_sku',
       title: 'Swap an existing placed item to another real-world SKU',
       description:
-        'Replace the SKU code (and optionally name, quantity, or unit price override) on an existing `catalog:sku-item` node in a single undo step.',
+        'Replace the SKU code (and optionally name, quantity, roomName, or unit price override) on an existing `catalog:sku-item` node in a single undo step.',
       runsIn: 'operation',
       input: {
         nodeId: z.string().min(1),
         newSku: z.string().min(3),
+        name: z.string().optional(),
         quantity: z.number().int().min(1).max(500).optional(),
-        unitPriceOverrideUsd: z.number().min(0).optional(),
+        unitPriceOverrideUsd: z.number().finite().min(0).optional(),
         roomName: z.string().optional(),
       },
     },
@@ -88,8 +94,8 @@ export const catalogAgentTools: PluginAgentTools = {
         'Aggregate all placed `catalog:sku-item` nodes across the building scene by SKU, trade, and CSI MasterFormat division with optional markup, sales tax, and RFC-4180 CSV.',
       runsIn: 'operation',
       input: {
-        markupPct: z.number().min(0).max(200).default(0),
-        salesTaxPct: z.number().min(0).max(30).default(0),
+        markupPct: z.number().finite().min(0).max(200).default(0),
+        salesTaxPct: z.number().finite().min(0).max(30).default(0),
         includeCsv: z.boolean().default(true),
       },
     },
@@ -106,15 +112,15 @@ export const catalogAgentTools: PluginAgentTools = {
     },
     {
       name: 'catalog_list_recipes',
-      title: 'List 90 parametric SolidCraft B-rep CAD templates (manufactured vs site-built)',
+      title: 'List 101 parametric SolidCraft B-rep CAD templates (manufactured vs site-built)',
       description:
-        'Browse or search all 90 parametric B-rep CAD families across 9 trades with their `buildMode` (`manufactured` vs `site-built`) and exact millimeter parameter schemas.',
+        'Browse or search all 101 parametric B-rep CAD families across 9 trades with their `buildMode` (`manufactured` vs `site-built`) and exact millimeter parameter schemas.',
       runsIn: 'operation',
       input: {
         trade: TradeEnum.optional(),
         buildMode: z.enum(['manufactured', 'site-built']).optional(),
         query: z.string().optional(),
-        limit: z.number().int().min(1).max(100).default(30),
+        limit: z.number().int().min(1).max(101).default(30),
       },
     },
     {
@@ -132,15 +138,15 @@ export const catalogAgentTools: PluginAgentTools = {
         csiDivision: z.string().optional(),
         unitOfMeasure: z.string().optional(),
         specUrl: z.string().optional(),
-        params: z.record(z.string(), z.number()).default({}),
+        params: z.record(z.string(), z.number().finite()).default({}),
         customModelUrl: z.string().optional(),
-        customDimensionsMm: Vec3.optional(),
+        customDimensionsMm: PositiveVec3.optional(),
         levelId: z.string().optional(),
-        position: Vec3.default([0, 0, 0]),
-        rotation: z.number().default(0),
+        position: Vec3.optional(),
+        rotation: z.number().finite().default(0),
         quantity: z.number().int().min(1).max(500).default(1),
         roomName: z.string().default('Unassigned'),
-        unitPriceOverrideUsd: z.number().min(0).optional(),
+        unitPriceOverrideUsd: z.number().finite().min(0).optional(),
         notes: z.string().default(''),
       },
     },
@@ -158,14 +164,14 @@ export const catalogAgentTools: PluginAgentTools = {
         name: z.string().min(4),
         csiDivision: z.string().default('00 00 00'),
         unitOfMeasure: z.string().default('ea'),
-        unitPriceOverrideUsd: z.number().min(0),
+        unitPriceOverrideUsd: z.number().finite().min(0),
         specUrl: z.string().optional(),
-        params: z.record(z.string(), z.number()).default({}),
+        params: z.record(z.string(), z.number().finite()).default({}),
         customModelUrl: z.string().optional(),
-        customDimensionsMm: Vec3.optional(),
+        customDimensionsMm: PositiveVec3.optional(),
         levelId: z.string().optional(),
-        position: Vec3.default([0, 0, 0]),
-        rotation: z.number().default(0),
+        position: Vec3.optional(),
+        rotation: z.number().finite().default(0),
         quantity: z.number().int().min(1).max(500).default(1),
         roomName: z.string().default('Unassigned'),
         notes: z.string().default(''),

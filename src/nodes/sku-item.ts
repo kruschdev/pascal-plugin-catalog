@@ -50,8 +50,16 @@ let resolverConfig: CatalogAssetResolverConfig = {
   assetBaseUrl: DEFAULT_ASSET_BASE_URL,
 }
 
+interface GlbCacheEntry {
+  promise: Promise<Group>
+  activeReaders: number
+  evicted: boolean
+  template?: Group
+  disposed: boolean
+}
+
 const MAX_GLB_CACHE = 64
-const glbTemplateCache = new Map<string, Promise<Group>>()
+const glbTemplateCache = new Map<string, GlbCacheEntry>()
 let lazyGlbLoader: GLTFLoader | null = null
 
 const MATERIAL_TEXTURE_KEYS = [
@@ -85,7 +93,7 @@ function getGlbLoader(): GLTFLoader {
     manager.setURLModifier((url) => {
       // Allow blob: URLs produced internally by GLTFLoader for embedded GLB buffers/textures, plus safe http(s)/relative URLs
       if (url.startsWith('blob:') || isSafeAssetBaseUrl(url)) return url
-      return ''
+      return 'invalid://blocked'
     })
     lazyGlbLoader = new GLTFLoader(manager)
   }
@@ -121,15 +129,26 @@ function disposeThreeSubtree(root: Object3D): void {
   })
 }
 
-function cloneMaterialWithTextures(mat: Material): Material {
+function cloneMaterialWithTextures(
+  mat: Material,
+  matMap: Map<Material, Material>,
+  texMap: Map<Texture, Texture>,
+): Material {
+  const existing = matMap.get(mat)
+  if (existing) return existing
   const cloned = mat.clone()
+  matMap.set(mat, cloned)
   const src = mat as unknown as Record<string, unknown>
   const dst = cloned as unknown as Record<string, unknown>
   for (const key of MATERIAL_TEXTURE_KEYS) {
     const tex = src[key] as Texture | null | undefined
     if (tex && typeof tex.clone === 'function') {
-      const clonedTex = tex.clone()
-      clonedTex.needsUpdate = true
+      let clonedTex = texMap.get(tex)
+      if (!clonedTex) {
+        clonedTex = tex.clone()
+        clonedTex.needsUpdate = true
+        texMap.set(tex, clonedTex)
+      }
       dst[key] = clonedTex
     }
   }
@@ -138,16 +157,20 @@ function cloneMaterialWithTextures(mat: Material): Material {
 
 function cloneIsolatedTemplate(template: Group): Group {
   const clone = template.clone(true)
+  const matMap = new Map<Material, Material>()
+  const texMap = new Map<Texture, Texture>()
   clone.traverse((obj) => {
-    const mesh = obj as Mesh
-    if (!mesh.isMesh) return
-    if (mesh.geometry) {
-      mesh.geometry = mesh.geometry.clone()
+    const candidate = obj as unknown as {
+      geometry?: { clone?: () => unknown }
+      material?: Material | Material[]
     }
-    if (Array.isArray(mesh.material)) {
-      mesh.material = mesh.material.map((m) => (m ? cloneMaterialWithTextures(m) : m))
-    } else if (mesh.material) {
-      mesh.material = cloneMaterialWithTextures(mesh.material)
+    if (candidate.geometry && typeof candidate.geometry.clone === 'function') {
+      candidate.geometry = candidate.geometry.clone() as { clone?: () => unknown }
+    }
+    if (Array.isArray(candidate.material)) {
+      candidate.material = candidate.material.map((m) => (m ? cloneMaterialWithTextures(m, matMap, texMap) : m))
+    } else if (candidate.material) {
+      candidate.material = cloneMaterialWithTextures(candidate.material, matMap, texMap)
     }
   })
   return clone
@@ -156,14 +179,32 @@ function cloneIsolatedTemplate(template: Group): Group {
 function isAttachedToActiveHierarchy(obj: Object3D, originalRoot: Object3D): boolean {
   let cur: Object3D | null = obj
   let depth = 0
-  while (cur.parent) {
+  while (cur.parent && depth < 256) {
     cur = cur.parent
     depth += 1
   }
-  if (depth === 0) return false
+  if (depth === 0 || depth >= 256) return false
   // Unreparented standalone Three.js usage stays under `originalRoot`; once reparented by Pascal GeometrySystem,
   // strictly require attachment to a live Three.js Scene so removed/detached host groups never hydrate GPU buffers.
   return cur === originalRoot || Boolean((cur as { isScene?: boolean }).isScene)
+}
+
+function disposeCacheEntryIfIdle(entry: GlbCacheEntry): void {
+  if (!entry.evicted || entry.disposed || entry.activeReaders > 0 || !entry.template) return
+  entry.disposed = true
+  const tpl = entry.template
+  entry.template = undefined
+  tpl.userData.__disposed = true
+  disposeThreeSubtree(tpl)
+}
+
+function evictCacheEntry(entry: GlbCacheEntry): void {
+  entry.evicted = true
+  if (entry.template) {
+    disposeCacheEntryIfIdle(entry)
+  } else {
+    void entry.promise.then(() => disposeCacheEntryIfIdle(entry)).catch(() => {})
+  }
 }
 
 /**
@@ -202,21 +243,20 @@ export function getCatalogAssetResolver(): Readonly<CatalogAssetResolverConfig> 
 }
 
 /**
- * Clear the in-memory `GLTFLoader` template cache and dispose cached GPU geometries/materials.
+ * Clear the in-memory `GLTFLoader` template cache and dispose cached GPU geometries/materials
+ * safely once any active in-flight hydration readers complete.
  */
 export function clearCatalogGlbCache(): void {
-  for (const pending of glbTemplateCache.values()) {
-    void pending.then(disposeThreeSubtree).catch(() => {})
-  }
+  const entries = [...glbTemplateCache.values()]
   glbTemplateCache.clear()
+  for (const entry of entries) {
+    evictCacheEntry(entry)
+  }
 }
 
-function loadGlbTemplate(url: string): Promise<Group> {
-  if (!isSafeAssetBaseUrl(url)) {
-    return Promise.reject(new Error(`Unsafe GLB URL rejected: ${url}`))
-  }
+function acquireGlbTemplateEntry(url: string): GlbCacheEntry {
   const cached = glbTemplateCache.get(url)
-  if (cached) {
+  if (cached && !cached.evicted && !cached.disposed) {
     // Refresh LRU recency
     glbTemplateCache.delete(url)
     glbTemplateCache.set(url, cached)
@@ -228,11 +268,17 @@ function loadGlbTemplate(url: string): Promise<Group> {
       const oldest = glbTemplateCache.get(oldestKey)
       glbTemplateCache.delete(oldestKey)
       if (oldest) {
-        void oldest.then(disposeThreeSubtree).catch(() => {})
+        evictCacheEntry(oldest)
       }
     }
   }
-  const pending = getGlbLoader()
+  const entry: GlbCacheEntry = {
+    promise: Promise.resolve(new Group()),
+    activeReaders: 0,
+    evicted: false,
+    disposed: false,
+  }
+  entry.promise = getGlbLoader()
     .loadAsync(url)
     .then((gltf) => {
       const template = new Group()
@@ -245,14 +291,38 @@ function loadGlbTemplate(url: string): Promise<Group> {
         }
       })
       template.add(gltf.scene)
+      entry.template = template
+      if (entry.evicted) {
+        disposeCacheEntryIfIdle(entry)
+      }
       return template
     })
     .catch((err) => {
-      glbTemplateCache.delete(url)
+      if (glbTemplateCache.get(url) === entry) {
+        glbTemplateCache.delete(url)
+      }
       throw err
     })
-  glbTemplateCache.set(url, pending)
-  return pending
+  glbTemplateCache.set(url, entry)
+  return entry
+}
+
+async function loadIsolatedGlbClone(url: string): Promise<Group> {
+  if (!isSafeAssetBaseUrl(url)) {
+    throw new Error(`Unsafe GLB URL rejected: ${url}`)
+  }
+  const entry = acquireGlbTemplateEntry(url)
+  entry.activeReaders += 1
+  try {
+    const template = await entry.promise
+    if (entry.disposed || template.userData.__disposed) {
+      throw new Error(`GLB template was disposed before cloning: ${url}`)
+    }
+    return cloneIsolatedTemplate(template)
+  } finally {
+    entry.activeReaders -= 1
+    disposeCacheEntryIfIdle(entry)
+  }
 }
 
 function safeNum(v: unknown, fallback = 0): number {
@@ -317,9 +387,11 @@ function resolveNodeBoundsMeters(node: CatalogSkuItemNode): readonly [number, nu
 
 /**
  * Build a grounded (`y = 0`), dimension-accurate Three.js Group for any real-world SKU
- * or custom parametric SolidCraft item. Immediately renders an architectural placeholder
- * shell matching exact `dimensionsMm`, and asynchronously swaps in the verified `.glb`
- * mesh when running inside a browser host.
+ * or custom parametric SolidCraft item.
+ *
+ * Hierarchy: `root -> container (sku-container:<sku>) -> (sku-proxy-envelope | sku-brep:<sku>)`.
+ * Immediately renders an architectural placeholder shell matching exact `dimensionsMm`, and
+ * asynchronously swaps in an isolated cloned `.glb` mesh when running inside a browser host.
  */
 export function buildCatalogSkuItemGeometry(
   node: CatalogSkuItemNode,
@@ -410,27 +482,30 @@ export function buildCatalogSkuItemGeometry(
   if (canFetchGlb && typeof root.userData.modelUrl === 'string') {
     const modelUrl = root.userData.modelUrl
     const meshTag = rec?.sku ?? node.sku
-    void loadGlbTemplate(modelUrl)
-      .then((template) => {
+    const disposeProxy = () => {
+      boxGeo.dispose()
+      boxMat.dispose()
+      edgesGeo.dispose()
+      edgesMat.dispose()
+    }
+    void loadIsolatedGlbClone(modelUrl)
+      .then((clone) => {
         // Guard against stale async hydration if GeometrySystem disposed/detached `container` or removed its host group
         if (!isAttachedToActiveHierarchy(container, root) || proxyGroup.parent !== container) {
-          boxGeo.dispose()
-          boxMat.dispose()
-          edgesGeo.dispose()
-          edgesMat.dispose()
+          disposeThreeSubtree(clone)
+          disposeProxy()
           return
         }
-        const clone = cloneIsolatedTemplate(template)
         clone.name = `sku-brep:${meshTag}`
         container.remove(proxyGroup)
-        boxGeo.dispose()
-        boxMat.dispose()
-        edgesGeo.dispose()
-        edgesMat.dispose()
+        disposeProxy()
         container.add(clone)
       })
       .catch(() => {
-        // Keep dimension-accurate proxy envelope gracefully if .glb host is offline/unconfigured
+        // Dispose orphaned proxy buffers if detached before failure; otherwise keep proxy envelope gracefully
+        if (!isAttachedToActiveHierarchy(container, root) || proxyGroup.parent !== container) {
+          disposeProxy()
+        }
       })
   }
 
@@ -449,8 +524,9 @@ export function buildCatalogSkuItemFloorplan(
   const [wM, , dM] = resolveNodeBoundsMeters(node)
   const activeTrade = rec?.trade ?? node.customTrade ?? customRecipe?.trade
   const stroke = activeTrade ? TRADE_COLORS[activeTrade] : '#38bdf8'
-  const cx = safeNum(node.position[0])
-  const cz = safeNum(node.position[2])
+  const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
+  const cx = safeNum(pos[0])
+  const cz = safeNum(pos[2])
   const cos = Math.cos(safeNum(node.rotation))
   const sin = Math.sin(safeNum(node.rotation))
   const hw = wM / 2
@@ -512,12 +588,15 @@ export const catalogSkuItemRenderDefinition: NodeDefinition<typeof CatalogSkuIte
       typeof n.assetBaseUrlOverride === 'string' && isSafeAssetBaseUrl(n.assetBaseUrlOverride)
         ? sanitizeAssetBaseUrl(n.assetBaseUrlOverride)
         : resolverConfig.assetBaseUrl
-    const pos = Array.isArray(n.position) ? n.position.map((v) => safeNum(v)) : [0, 0, 0]
+    const safeCustomModelUrl =
+      typeof n.customModelUrl === 'string' && isSafeAssetBaseUrl(n.customModelUrl)
+        ? n.customModelUrl.trim()
+        : ''
+    // Omit position/rotation: Pascal's GeometrySystem binds host transforms via ParametricNodeRenderer,
+    // so moving/rotating an item never tears down or re-clones the hydrated .glb mesh.
     return JSON.stringify([
       n.sku,
-      pos,
-      safeNum(n.rotation),
-      n.customModelUrl ?? '',
+      safeCustomModelUrl,
       n.customDimensionsMm ?? null,
       n.customTrade ?? '',
       n.customRecipeId ?? '',
@@ -529,7 +608,7 @@ export const catalogSkuItemRenderDefinition: NodeDefinition<typeof CatalogSkuIte
   floorplan: buildCatalogSkuItemFloorplan,
   presentation: {
     label: 'Real-World SKU Asset',
-    description: 'Verified real-world manufacturer & Home Depot B-rep 3D asset (606+ SKUs across 9 trades).',
+    description: 'Verified real-world manufacturer & Home Depot B-rep 3D asset (678+ SKUs across 9 trades).',
     icon: { kind: 'iconify', name: 'lucide:package' },
     paletteSection: 'furnish',
   },

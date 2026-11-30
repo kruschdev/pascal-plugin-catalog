@@ -14,11 +14,15 @@ import {
   TRADE_COLORS,
   TRADE_LABELS,
 } from '../catalog'
+import { fmtUsd } from './format'
 import { useCatalogUi } from './store'
 
 export default function CatalogScheduleView() {
   const nodes = useScene((s) => s.nodes) as unknown as Readonly<Record<string, CatalogSceneNodeLike>>
-  const { markupPct, salesTaxPct, setMarkupPct, setSalesTaxPct } = useCatalogUi()
+  const markupPct = useCatalogUi((s) => s.markupPct)
+  const salesTaxPct = useCatalogUi((s) => s.salesTaxPct)
+  const setMarkupPct = useCatalogUi((s) => s.setMarkupPct)
+  const setSalesTaxPct = useCatalogUi((s) => s.setSalesTaxPct)
 
   const bom = useMemo(
     () => buildCatalogBom(nodes, { markupPct, salesTaxPct }),
@@ -32,7 +36,9 @@ export default function CatalogScheduleView() {
     const a = document.createElement('a')
     a.href = url
     a.download = 'pascal-real-sku-bom.csv'
+    document.body.appendChild(a)
     a.click()
+    a.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
@@ -90,18 +96,18 @@ export default function CatalogScheduleView() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
         <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
           <div style={{ fontSize: 11, opacity: 0.7 }}>Materials Subtotal</div>
-          <div style={{ fontSize: 20, fontWeight: 700 }}>${bom.materialSubtotalUsd.toLocaleString()}</div>
+          <div style={{ fontSize: 20, fontWeight: 700 }}>{fmtUsd(bom.materialSubtotalUsd)}</div>
         </div>
         <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
           <div style={{ fontSize: 11, opacity: 0.7 }}>Grand Total (incl. Markup &amp; Tax)</div>
-          <div style={{ fontSize: 20, fontWeight: 700, color: '#4ade80' }}>${bom.grandTotalUsd.toLocaleString()}</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: '#4ade80' }}>{fmtUsd(bom.grandTotalUsd)}</div>
         </div>
         {Object.entries(bom.subtotalByTrade).map(([trade, total]) => (
           <div key={trade} style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
             <div style={{ fontSize: 11, color: TRADE_COLORS[trade as keyof typeof TRADE_COLORS] ?? '#94a3b8' }}>
               {TRADE_LABELS[trade as keyof typeof TRADE_LABELS] ?? trade}
             </div>
-            <div style={{ fontSize: 18, fontWeight: 700 }}>${total.toLocaleString()}</div>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>{fmtUsd(total)}</div>
           </div>
         ))}
       </div>
@@ -120,8 +126,11 @@ export default function CatalogScheduleView() {
             </tr>
           </thead>
           <tbody>
-            {bom.lines.map((line) => (
-              <tr key={`${line.sku}-${line.unitPriceUsd}`} style={{ borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
+            {bom.lines.map((line, idx) => (
+              <tr
+                key={`${line.sku}-${line.manufacturer}-${line.unitOfMeasure}-${line.unitPriceUsd}-${idx}`}
+                style={{ borderBottom: '1px solid rgba(255,255,255,0.08)' }}
+              >
                 <td style={{ padding: '7px 6px', fontFamily: 'ui-monospace, monospace', fontWeight: 700 }}>{line.sku}</td>
                 <td style={{ padding: '7px 6px' }}>{line.manufacturer}</td>
                 <td style={{ padding: '7px 6px' }}>{line.name}</td>
@@ -129,8 +138,8 @@ export default function CatalogScheduleView() {
                 <td style={{ padding: '7px 6px' }}>
                   {line.quantity} {line.unitOfMeasure}
                 </td>
-                <td style={{ padding: '7px 6px' }}>${line.unitPriceUsd.toFixed(2)}</td>
-                <td style={{ padding: '7px 6px', fontWeight: 700 }}>${line.extendedUsd.toFixed(2)}</td>
+                <td style={{ padding: '7px 6px' }}>{fmtUsd(line.unitPriceUsd)}</td>
+                <td style={{ padding: '7px 6px', fontWeight: 700 }}>{fmtUsd(line.extendedUsd)}</td>
               </tr>
             ))}
             {bom.lines.length === 0 && (

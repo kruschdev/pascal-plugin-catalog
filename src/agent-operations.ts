@@ -38,13 +38,25 @@ function asRecord(nodes: SceneNodes): Readonly<Record<string, CatalogSceneNodeLi
   return nodes as unknown as Readonly<Record<string, CatalogSceneNodeLike>>
 }
 
+function isLevelNode(nodes: SceneNodes, id: string | null | undefined): id is string {
+  return Boolean(id && (nodes[id] as { type?: string } | undefined)?.type === 'level')
+}
+
 function resolveLevelId(nodes: SceneNodes, requested: string | undefined, ctx: AgentContext): string | null {
-  if (requested && nodes[requested]) return requested
-  if (ctx.activeLevelId && nodes[ctx.activeLevelId]) return ctx.activeLevelId
+  if (requested !== undefined) {
+    return isLevelNode(nodes, requested) ? requested : null
+  }
+  if (isLevelNode(nodes, ctx.activeLevelId)) return ctx.activeLevelId
   for (const n of Object.values(nodes)) {
     if ((n as { type?: string }).type === 'level') return (n as { id: string }).id
   }
   return null
+}
+
+function rotatedFootprintMeters(widthM: number, depthM: number, rotationRad: number): readonly [number, number] {
+  const cos = Math.abs(Math.cos(rotationRad))
+  const sin = Math.abs(Math.sin(rotationRad))
+  return [widthM * cos + depthM * sin, widthM * sin + depthM * cos]
 }
 
 function deterministicId(prefix: string, nodes: SceneNodes): string {
@@ -95,6 +107,7 @@ interface ForgeCustomItemOutput {
     dimensionsMm: readonly [number, number, number]
     modelUrl: string | null
     materialTakeoff?: SiteBuiltMaterialTakeoff
+    doorwayWarning?: string
   }
   changes: CatalogOpChanges
 }
@@ -110,6 +123,7 @@ function executeForgeCustomItem(
   nodes: SceneNodes,
   input: ForgeCustomItemInput,
   ctx: AgentContext,
+  options: { allowRuntimeSkuOverwrite?: boolean } = {},
 ): ForgeCustomItemOutput {
   const recipe = getRecipeById(input.recipeId)
   if (!recipe) {
@@ -120,7 +134,12 @@ function executeForgeCustomItem(
   }
   const levelId = resolveLevelId(nodes, input.levelId, ctx)
   if (!levelId) {
-    refuse('level_not_found', 'No building level found in scene to host item.')
+    refuse(
+      'level_not_found',
+      input.levelId !== undefined
+        ? `Building level "${input.levelId}" was not found in scene.`
+        : 'No building level found in scene to host item.',
+    )
   }
 
   const buildMode = recipe.buildMode
@@ -140,14 +159,24 @@ function executeForgeCustomItem(
         `Recipe "${recipe.id}" is a manufactured product and requires real-world grounding: provide a real sku (MPN/part #), manufacturer (brand), and retailChannel (e.g. "Ferguson Plumbing Supply", "Graybar", "ABC Supply"), or use catalog_register_real_sku.`,
       )
     }
+  } else if (trimmedSku && !isRealGroundingValue(trimmedSku, 3)) {
+    refuse('invalid_input', 'Optional sku for site-built assembly must be a non-placeholder string of at least 3 characters.')
   }
 
-  // Prevent colliding with an existing built-in catalog SKU code (which would hijack BOM resolution)
-  if (trimmedSku && isBuiltinSkuCode(trimmedSku)) {
-    refuse(
-      'sku_already_exists',
-      `SKU "${trimmedSku}" already exists in the built-in catalog. Use catalog_place_sku to place it instead of overriding it as a custom item.`,
-    )
+  // Prevent colliding with an existing built-in (or conflicting runtime) catalog SKU code
+  if (trimmedSku) {
+    if (isBuiltinSkuCode(trimmedSku)) {
+      refuse(
+        'sku_already_exists',
+        `SKU "${trimmedSku}" already exists in the built-in catalog. Use catalog_place_sku to place it instead of overriding it as a custom item.`,
+      )
+    }
+    if (!options.allowRuntimeSkuOverwrite && getSkuByCode(trimmedSku)) {
+      refuse(
+        'sku_already_exists',
+        `SKU "${trimmedSku}" already exists in the runtime catalog. Use catalog_place_sku to place it or catalog_register_real_sku to update it.`,
+      )
+    }
   }
 
   let safeSpecUrl: string | undefined
@@ -163,7 +192,37 @@ function executeForgeCustomItem(
     refuse('invalid_params', paramCheck.error)
   }
 
-  let position: [number, number, number] = [0, 0, 0]
+  let dimsMm: readonly [number, number, number]
+  if (input.customDimensionsMm !== undefined) {
+    if (
+      !Array.isArray(input.customDimensionsMm) ||
+      input.customDimensionsMm.length !== 3 ||
+      !input.customDimensionsMm.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+    ) {
+      refuse('invalid_input', 'customDimensionsMm must be 3 positive finite numbers [w, h, d] in mm.')
+    }
+    dimsMm = [
+      Math.round(input.customDimensionsMm[0]),
+      Math.round(input.customDimensionsMm[1]),
+      Math.round(input.customDimensionsMm[2]),
+    ]
+  } else {
+    dimsMm = estimateRecipeBoundsMm(recipe, paramCheck.params)
+  }
+
+  let rotation = 0
+  if (input.rotation !== undefined) {
+    if (typeof input.rotation !== 'number' || !Number.isFinite(input.rotation)) {
+      refuse('invalid_input', 'rotation must be a finite number in radians.')
+    }
+    rotation = input.rotation
+  }
+
+  const rawNodes = nodes as unknown as Readonly<Record<string, Record<string, unknown>>>
+  const ceilingHeightM = resolveLevelCeilingHeightM(rawNodes, levelId)
+  const defaultMountY = resolveDefaultMountElevationM(recipe.id, dimsMm[1] / 1000, ceilingHeightM)
+
+  let position: [number, number, number] = [0, defaultMountY, 0]
   if (input.position !== undefined) {
     if (
       !Array.isArray(input.position) ||
@@ -174,19 +233,29 @@ function executeForgeCustomItem(
     }
     position = [input.position[0], input.position[1], input.position[2]]
   }
-  let rotation = 0
-  if (input.rotation !== undefined) {
-    if (typeof input.rotation !== 'number' || !Number.isFinite(input.rotation)) {
-      refuse('invalid_input', 'rotation must be a finite number in radians.')
-    }
-    rotation = input.rotation
-  }
+
+  const [rotW, rotD] = rotatedFootprintMeters(dimsMm[0] / 1000, dimsMm[2] / 1000, rotation)
+  const doorwayConflict = findDoorwayClearanceConflict(
+    rawNodes,
+    levelId,
+    position[0],
+    position[2],
+    rotW,
+    rotD,
+    position[1],
+  )
+
   let quantity = 1
   if (input.quantity !== undefined) {
-    if (typeof input.quantity !== 'number' || !Number.isFinite(input.quantity) || input.quantity < 1 || input.quantity > 500) {
+    if (
+      typeof input.quantity !== 'number' ||
+      !Number.isInteger(input.quantity) ||
+      input.quantity < 1 ||
+      input.quantity > 500
+    ) {
       refuse('invalid_input', 'quantity must be a finite integer between 1 and 500.')
     }
-    quantity = Math.round(input.quantity)
+    quantity = input.quantity
   }
   let unitPriceOverrideUsd: number | undefined
   if (input.unitPriceOverrideUsd !== undefined) {
@@ -210,29 +279,16 @@ function executeForgeCustomItem(
     customModelUrl = input.customModelUrl.trim()
   }
 
-  let dimsMm: readonly [number, number, number]
-  if (input.customDimensionsMm !== undefined) {
-    if (
-      !Array.isArray(input.customDimensionsMm) ||
-      input.customDimensionsMm.length !== 3 ||
-      !input.customDimensionsMm.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
-    ) {
-      refuse('invalid_input', 'customDimensionsMm must be 3 positive finite numbers [w, h, d] in mm.')
-    }
-    dimsMm = [
-      Math.round(input.customDimensionsMm[0]),
-      Math.round(input.customDimensionsMm[1]),
-      Math.round(input.customDimensionsMm[2]),
-    ]
-  } else {
-    dimsMm = estimateRecipeBoundsMm(recipe, paramCheck.params)
-  }
-
   const id = deterministicId('catsku', nodes)
+  const siteSlug = recipe.id
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .slice(0, 24)
+    .replace(/-+$/g, '')
   const resolvedSku =
     buildMode === 'manufactured'
       ? trimmedSku
-      : trimmedSku || `SITEBUILT-${recipe.id.toUpperCase().replace(/[^A-Z0-9]+/g, '-').slice(0, 24)}-${id.replace(/^catsku_/, '')}`
+      : trimmedSku || `SITEBUILT-${siteSlug || 'ITEM'}-${id.replace(/^catsku_/, '')}`
   const resolvedMfr = buildMode === 'manufactured' ? trimmedMfr : 'Site-Built Assembly'
   const resolvedChannel = buildMode === 'manufactured' ? trimmedChannel : 'Raw Materials Takeoff'
   const displayName =
@@ -294,6 +350,11 @@ function executeForgeCustomItem(
       dimensionsMm: dimsMm,
       modelUrl: customModelUrl ?? null,
       ...(materialTakeoff ? { materialTakeoff } : {}),
+      ...(doorwayConflict
+        ? {
+            doorwayWarning: `Placed within ${doorwayConflict.distanceM}m of "${doorwayConflict.doorName}" doorway swing.`,
+          }
+        : {}),
     },
     changes: {
       create: [{ node: node as unknown as AnyNode, parentId: levelId }],
@@ -323,6 +384,18 @@ export const catalogAgentOperations = {
     }
     changes: CatalogOpChanges
   } => {
+    if (
+      input.maxPriceUsd !== undefined &&
+      (typeof input.maxPriceUsd !== 'number' || !Number.isFinite(input.maxPriceUsd) || input.maxPriceUsd < 0)
+    ) {
+      refuse('invalid_input', 'maxPriceUsd must be a finite non-negative number.')
+    }
+    if (
+      input.limit !== undefined &&
+      (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100)
+    ) {
+      refuse('invalid_input', 'limit must be an integer between 1 and 100.')
+    }
     const skus = searchSkus(input)
     return {
       result: {
@@ -365,11 +438,24 @@ export const catalogAgentOperations = {
   } => {
     const rec = getSkuByCode(input.sku)
     if (!rec) {
-      refuse('sku_not_found', `SKU "${input.sku}" was not found in the 606-SKU catalog. Run catalog_search_skus first.`)
+      refuse('sku_not_found', `SKU "${input.sku}" was not found in the SKU catalog. Run catalog_search_skus first.`)
     }
     const levelId = resolveLevelId(nodes, input.levelId, ctx)
     if (!levelId) {
-      refuse('level_not_found', 'No building level found in scene to host catalog SKU item.')
+      refuse(
+        'level_not_found',
+        input.levelId !== undefined
+          ? `Building level "${input.levelId}" was not found in scene.`
+          : 'No building level found in scene to host catalog SKU item.',
+      )
+    }
+
+    let rotation = 0
+    if (input.rotation !== undefined) {
+      if (typeof input.rotation !== 'number' || !Number.isFinite(input.rotation)) {
+        refuse('invalid_input', 'rotation must be a finite number in radians.')
+      }
+      rotation = input.rotation
     }
 
     const id = deterministicId('catsku', nodes)
@@ -388,28 +474,27 @@ export const catalogAgentOperations = {
       }
       position = [input.position[0], input.position[1], input.position[2]]
     }
+    const [rotW, rotD] = rotatedFootprintMeters(boundsMeters[0], boundsMeters[2], rotation)
     const doorwayConflict = findDoorwayClearanceConflict(
       rawNodes,
       levelId,
       position[0],
       position[2],
-      boundsMeters[0],
-      boundsMeters[2],
+      rotW,
+      rotD,
       position[1],
     )
-    let rotation = 0
-    if (input.rotation !== undefined) {
-      if (typeof input.rotation !== 'number' || !Number.isFinite(input.rotation)) {
-        refuse('invalid_input', 'rotation must be a finite number in radians.')
-      }
-      rotation = input.rotation
-    }
     let quantity = 1
     if (input.quantity !== undefined) {
-      if (typeof input.quantity !== 'number' || !Number.isFinite(input.quantity) || input.quantity < 1 || input.quantity > 500) {
+      if (
+        typeof input.quantity !== 'number' ||
+        !Number.isInteger(input.quantity) ||
+        input.quantity < 1 ||
+        input.quantity > 500
+      ) {
         refuse('invalid_input', 'quantity must be a finite integer between 1 and 500.')
       }
-      quantity = Math.round(input.quantity)
+      quantity = input.quantity
     }
     let unitPriceOverrideUsd: number | undefined
     if (input.unitPriceOverrideUsd !== undefined) {
@@ -486,6 +571,7 @@ export const catalogAgentOperations = {
     input: {
       nodeId: string
       newSku: string
+      name?: string
       quantity?: number
       unitPriceOverrideUsd?: number
       roomName?: string
@@ -510,9 +596,10 @@ export const catalogAgentOperations = {
       refuse('sku_not_found', `Replacement SKU "${input.newSku}" was not found in the catalog.`)
     }
 
+    const resolvedName = input.name?.trim() || rec.name
     const patch: Record<string, unknown> = {
       sku: rec.sku,
-      name: rec.name,
+      name: resolvedName,
       metadata: {
         manufacturer: rec.manufacturer,
         csiDivision: rec.csiDivision,
@@ -521,11 +608,36 @@ export const catalogAgentOperations = {
         ...(rec.pascalSkuId ? { pascalSkuId: rec.pascalSkuId } : {}),
       },
     }
+    // Clear any stale custom/site-built fields from the prior node so BOM and 3D renderer use the new SKU cleanly
+    const customFields = [
+      'customModelUrl',
+      'customDimensionsMm',
+      'customRecipeId',
+      'customTrade',
+      'customParams',
+      'customManufacturer',
+      'customRetailChannel',
+      'customCsiDivision',
+      'customUnitOfMeasure',
+      'customSpecUrl',
+      'customBuildMode',
+    ] as const
+    const existingRaw = existing as unknown as Record<string, unknown>
+    for (const key of customFields) {
+      if (existingRaw[key] !== undefined) {
+        patch[key] = undefined
+      }
+    }
     if (input.quantity !== undefined) {
-      if (typeof input.quantity !== 'number' || !Number.isFinite(input.quantity) || input.quantity < 1 || input.quantity > 500) {
+      if (
+        typeof input.quantity !== 'number' ||
+        !Number.isInteger(input.quantity) ||
+        input.quantity < 1 ||
+        input.quantity > 500
+      ) {
         refuse('invalid_input', 'quantity must be a finite integer between 1 and 500.')
       }
-      patch.quantity = Math.round(input.quantity)
+      patch.quantity = input.quantity
     }
     if (input.unitPriceOverrideUsd !== undefined) {
       if (
@@ -550,7 +662,7 @@ export const catalogAgentOperations = {
         previousSku: String(existing.sku ?? ''),
         newSku: rec.sku,
         manufacturer: rec.manufacturer,
-        name: rec.name,
+        name: resolvedName,
         dimensionsMeters: resolveSkuBoundsMeters(rec),
       },
       changes: {
@@ -569,6 +681,18 @@ export const catalogAgentOperations = {
     }
     changes: CatalogOpChanges
   } => {
+    if (
+      input.markupPct !== undefined &&
+      (typeof input.markupPct !== 'number' || !Number.isFinite(input.markupPct) || input.markupPct < 0 || input.markupPct > 200)
+    ) {
+      refuse('invalid_input', 'markupPct must be a finite number between 0 and 200.')
+    }
+    if (
+      input.salesTaxPct !== undefined &&
+      (typeof input.salesTaxPct !== 'number' || !Number.isFinite(input.salesTaxPct) || input.salesTaxPct < 0 || input.salesTaxPct > 30)
+    ) {
+      refuse('invalid_input', 'salesTaxPct must be a finite number between 0 and 30.')
+    }
     const bom = buildCatalogBom(asRecord(nodes), {
       markupPct: input.markupPct ?? 0,
       salesTaxPct: input.salesTaxPct ?? 0,
@@ -593,7 +717,7 @@ export const catalogAgentOperations = {
     }
     changes: CatalogOpChanges
   } => {
-    const rawBase = input.assetBaseUrl.trim()
+    const rawBase = typeof input.assetBaseUrl === 'string' ? input.assetBaseUrl.trim() : ''
     if (!rawBase || !isSafeAssetBaseUrl(rawBase)) {
       refuse(
         'invalid_asset_base_url',
@@ -606,11 +730,13 @@ export const catalogAgentOperations = {
     const updates: Array<{ id: string; data: Partial<AnyNode> }> = []
 
     for (const n of placed) {
-      const rec = n.sku ? getSkuByCode(n.sku) : undefined
+      const isSiteBuiltOrDirectCustom =
+        n.customBuildMode === 'site-built' || Boolean(n.customModelUrl && n.customModelUrl.trim())
+      const rec = !isSiteBuiltOrDirectCustom && n.sku ? getSkuByCode(n.sku) : undefined
       if (rec && sampleUrls.length < 5) {
         sampleUrls.push({ sku: rec.sku, url: resolveSkuModelUrl(rec, { assetBaseUrl: normalizedBase }) })
       }
-      if (input.applyToExistingNodes) {
+      if (input.applyToExistingNodes && rec && !isSiteBuiltOrDirectCustom) {
         updates.push({ id: n.id, data: { assetBaseUrlOverride: normalizedBase } as unknown as Partial<AnyNode> })
       }
     }
@@ -688,6 +814,8 @@ export const catalogAgentOperations = {
     if (typeof input.unitPriceOverrideUsd !== 'number' || !Number.isFinite(input.unitPriceOverrideUsd) || input.unitPriceOverrideUsd < 0) {
       refuse('invalid_input', 'unitPriceOverrideUsd must be a finite non-negative number.')
     }
+    const normalizedCsi = input.csiDivision?.trim() || '00 00 00'
+    const normalizedUom = input.unitOfMeasure?.trim() || 'ea'
     const placed = executeForgeCustomItem(
       nodes,
       {
@@ -695,15 +823,21 @@ export const catalogAgentOperations = {
         sku: input.sku,
         manufacturer: input.manufacturer,
         retailChannel: input.retailChannel,
-        csiDivision: input.csiDivision || '00 00 00',
-        unitOfMeasure: input.unitOfMeasure || 'ea',
+        csiDivision: normalizedCsi,
+        unitOfMeasure: normalizedUom,
       },
       ctx,
+      { allowRuntimeSkuOverwrite: true },
     )
 
     // Register into the in-memory runtime SKU catalog so follow-up catalog_search_skus / catalog_place_sku / catalog_swap_sku find it
     const slugPart = placed.result.sku.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'custom'
     const slug = `sku-${slugPart}`.slice(0, 64).replace(/-+$/g, '')
+    const directModelUrl = placed.result.modelUrl?.trim()
+    const runtimeModelPath =
+      directModelUrl && isSafeAssetBaseUrl(directModelUrl)
+        ? directModelUrl
+        : `./${slug}.glb`
     try {
       registerRuntimeSku({
         sku: placed.result.sku,
@@ -716,15 +850,15 @@ export const catalogAgentOperations = {
         category: recipe.category,
         retailCategory: `${placed.result.retailChannel} > ${recipe.category}`,
         retailChannel: placed.result.retailChannel,
-        csiDivision: input.csiDivision?.trim() || '00 00 00',
+        csiDivision: normalizedCsi,
         nominalCallout: `${placed.result.dimensionsMm.join('×')} mm`,
         ...(input.specUrl?.trim() && isSafeHttpUrl(input.specUrl) ? { specUrl: input.specUrl.trim() } : {}),
-        unitOfMeasure: input.unitOfMeasure?.trim() || 'ea',
+        unitOfMeasure: normalizedUom,
         estUnitPriceUsd: input.unitPriceOverrideUsd,
         dimensionsMm: placed.result.dimensionsMm,
         glbBytes: 0,
         triangles: 0,
-        modelPath: `${slug}.glb`,
+        modelPath: runtimeModelPath,
       })
     } catch {
       // Built-in collision already refused above; ignore duplicate runtime overwrite errors
