@@ -142,9 +142,9 @@ export const catalogAgentTools: PluginAgentTools = {
     },
     {
       name: 'catalog_list_recipes',
-      title: 'List 101 parametric SolidCraft B-rep CAD templates (manufactured vs site-built)',
+      title: 'List 118 parametric SolidCraft B-rep CAD templates (manufactured vs site-built)',
       description:
-        'Browse or search all 101 parametric B-rep CAD families across 9 trades with their `buildMode` (`manufactured` vs `site-built`) and exact millimeter parameter schemas.',
+        'Browse or search all 118 parametric B-rep CAD families across 9 trades with their `buildMode` (`manufactured` vs `site-built`) and exact millimeter parameter schemas.',
       runsIn: 'operation',
       annotations: {
         readOnlyHint: true,
@@ -156,7 +156,7 @@ export const catalogAgentTools: PluginAgentTools = {
         trade: TradeEnum.optional(),
         buildMode: z.enum(['manufactured', 'site-built']).optional(),
         query: z.string().trim().optional(),
-        limit: z.number().int().min(1).max(101).default(30),
+        limit: z.number().int().min(1).max(118).default(30),
       },
     },
     {

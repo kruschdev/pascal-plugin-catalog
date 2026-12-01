@@ -818,9 +818,9 @@ export const catalogAgentOperations = {
         typeof input.limit !== 'number' ||
         !Number.isInteger(input.limit) ||
         input.limit < 1 ||
-        input.limit > 101
+        input.limit > 118
       ) {
-        refuse('invalid_input', 'limit must be an integer between 1 and 101.')
+        refuse('invalid_input', 'limit must be an integer between 1 and 118.')
       }
       limit = input.limit
     }

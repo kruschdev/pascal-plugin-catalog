@@ -1,7 +1,7 @@
 {
   "name": "@kruschdev/pascal-plugin-catalog",
-  "version": "0.1.0",
-  "description": "Real-World Manufacturer & Home Depot 3D B-Rep SKU Catalog plugin for Pascal Editor: 678+ verified GLB building products across 9 trades, 101 recipes, and 115 brands with configurable assetBaseUrl/CDN/forge bridge, faceted search, live SKU swapping, and CSI-coded procurement BOMs.",
+  "version": "0.2.0",
+  "description": "Real-World Manufacturer & Parametric 3D B-Rep CAD Ingester + SKU Catalog plugin for Pascal Editor: 733+ verified GLB building products across 9 trades, 118 parametric B-rep recipes (102 manufactured + 16 site-built), and 133 brands with live SolidCraft forging, faceted search, SKU swapping, and CSI-coded procurement BOMs.",
   "author": "Kevin Ruschman <kruschdev@users.noreply.github.com>",
   "license": "MIT",
   "repository": {
@@ -13,17 +13,43 @@
     "url": "https://github.com/kruschdev/pascal-plugin-catalog/issues"
   },
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./render": "./src/render.ts",
-    "./catalog": "./src/catalog/index.ts",
-    "./agent-tools": "./src/agent-tools.ts",
-    "./agent-operations": "./src/agent-operations.ts",
+    ".": {
+      "bun": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./src/index.ts"
+    },
+    "./render": {
+      "bun": "./src/render.ts",
+      "types": "./dist/render.d.ts",
+      "import": "./dist/render.js",
+      "default": "./src/render.ts"
+    },
+    "./catalog": {
+      "bun": "./src/catalog/index.ts",
+      "types": "./dist/catalog/index.d.ts",
+      "import": "./dist/catalog/index.js",
+      "default": "./src/catalog/index.ts"
+    },
+    "./agent-tools": {
+      "bun": "./src/agent-tools.ts",
+      "types": "./dist/agent-tools.d.ts",
+      "import": "./dist/agent-tools.js",
+      "default": "./src/agent-tools.ts"
+    },
+    "./agent-operations": {
+      "bun": "./src/agent-operations.ts",
+      "types": "./dist/agent-operations.d.ts",
+      "import": "./dist/agent-operations.js",
+      "default": "./src/agent-operations.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [
+    "dist",
     "src",
     "!src/__tests__",
     "README.md",
@@ -32,9 +58,12 @@
   "scripts": {
     "sync:manifest": "bun scripts/sync-sku-manifest.ts",
     "build": "NODE_ENV=production bun scripts/build-dist.ts",
+    "prepublishOnly": "bun run build",
     "check-types": "tsc --noEmit",
     "test": "bun test src",
     "check:render": "bun scripts/check-render-entry.ts",
+    "render:social": "bun scripts/render-social-preview.ts",
+    "render:launch": "bun scripts/render-mep-launch-video.ts",
     "check": "bun run check-types && bun test && bun run check:render && bun run build"
   },
   "peerDependencies": {

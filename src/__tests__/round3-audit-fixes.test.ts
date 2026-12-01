@@ -404,8 +404,8 @@ describe('Round 3 /audit-fix regression suite (CAT-B1..B8 & CAT-O1..O6)', () => 
 
     const defaultList = catalogAgentOperations.catalog_list_recipes(BASE_SCENE, {})
     expect(defaultList.result.count).toBe(30)
-    expect(() => catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { limit: 0 })).toThrow(/1 and 101/i)
-    expect(() => catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { limit: 102 })).toThrow(/1 and 101/i)
+    expect(() => catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { limit: 0 })).toThrow(/1 and 118/i)
+    expect(() => catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { limit: 119 })).toThrow(/1 and 118/i)
     expect(() => catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { trade: 'bogus' })).toThrow(/trade/i)
     expect(() =>
       catalogAgentOperations.catalog_list_recipes(BASE_SCENE, { buildMode: 'prefab' as 'manufactured' }),

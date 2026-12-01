@@ -31,20 +31,20 @@ const SCENE: SceneNodes = {
 const CTX = { activeLevelId: 'level_1' } as AgentContext
 
 describe('Real-World Multi-Supplier SKU Grounding & Site-Built Material Takeoffs', () => {
-  test('ships all 101 parametric CAD recipes split cleanly into 85 manufactured and 16 site-built', () => {
-    expect(BUILTIN_RECIPE_ITEMS.length).toBe(101)
+  test('ships all 118 parametric CAD recipes split cleanly into 102 manufactured and 16 site-built', () => {
+    expect(BUILTIN_RECIPE_ITEMS.length).toBe(118)
     const trades = new Set(BUILTIN_RECIPE_ITEMS.map((r) => r.trade))
     for (const t of CATALOG_TRADES) {
       expect(trades.has(t)).toBe(true)
     }
 
-    const manufactured = searchRecipes({ buildMode: 'manufactured' })
-    const siteBuilt = searchRecipes({ buildMode: 'site-built' })
-    expect(manufactured.length).toBe(85)
+    const manufactured = searchRecipes({ buildMode: 'manufactured', limit: 200 })
+    const siteBuilt = searchRecipes({ buildMode: 'site-built', limit: 200 })
+    expect(manufactured.length).toBe(102)
     expect(siteBuilt.length).toBe(16)
     expect(SITE_BUILT_RECIPE_IDS.size).toBe(16)
 
-    expect(searchRecipes({ trade: 'fenestration' }).length).toBe(24)
+    expect(searchRecipes({ trade: 'fenestration' }).length).toBe(26)
     expect(searchRecipes({ query: 'pergola' }).some((r) => r.id === 'outdoor-cedar-pergola')).toBe(true)
   })
 
