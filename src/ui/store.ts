@@ -1,14 +1,15 @@
 'use client'
 
+import { useScene } from '@pascal-app/editor'
 import { create } from 'zustand'
 import {
   type CatalogTrade,
   DEFAULT_ASSET_BASE_URL,
   DEFAULT_FORGE_BRIDGE_URL,
   isSafeAssetBaseUrl,
-  isSafeHttpUrl,
+  isSafeBridgeUrl,
 } from '../catalog'
-import { configureCatalogAssetResolver } from '../nodes/sku-item'
+import { configureCatalogAssetResolver, getCatalogAssetResolver } from '../nodes/sku-item'
 
 export type CatalogPanelTab = 'skus' | 'add-sku' | 'site-built'
 
@@ -45,7 +46,20 @@ function clampPct(v: number, max = 200): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0
 }
 
-export const useCatalogUi = create<CatalogUiState>((set) => ({
+function markPlacedCatalogNodesDirty(): void {
+  const sceneState = useScene.getState() as {
+    nodes?: Record<string, { id?: string; type?: string }>
+    markDirty?: (id: never) => void
+  }
+  if (typeof sceneState.markDirty !== 'function' || !sceneState.nodes) return
+  for (const [key, node] of Object.entries(sceneState.nodes)) {
+    if (node?.type === 'catalog:sku-item') {
+      sceneState.markDirty((node.id ?? key) as never)
+    }
+  }
+}
+
+export const useCatalogUi = create<CatalogUiState>((set, get) => ({
   activeTab: 'skus',
   query: '',
   activeTrade: '',
@@ -65,26 +79,46 @@ export const useCatalogUi = create<CatalogUiState>((set) => ({
   setManufacturer: (manufacturer) => set({ manufacturer }),
   setDefaultRoomName: (defaultRoomName) => set({ defaultRoomName }),
   setAssetBaseUrl: (assetBaseUrl) => {
+    const prevStoreVal = get().assetBaseUrl
+    const prevResolved = getCatalogAssetResolver().assetBaseUrl
     const trimmed = assetBaseUrl.trim()
     if (!trimmed) {
-      configureCatalogAssetResolver({ assetBaseUrl: DEFAULT_ASSET_BASE_URL })
+      const next = configureCatalogAssetResolver({ assetBaseUrl: DEFAULT_ASSET_BASE_URL })
       set({ assetBaseUrl: '' })
+      if (next.assetBaseUrl !== prevResolved || prevStoreVal !== '') {
+        markPlacedCatalogNodesDirty()
+      }
       return
     }
     if (isSafeAssetBaseUrl(trimmed)) {
-      configureCatalogAssetResolver({ assetBaseUrl: trimmed })
+      const next = configureCatalogAssetResolver({ assetBaseUrl: trimmed })
+      set({ assetBaseUrl })
+      if (next.assetBaseUrl !== prevResolved || prevStoreVal !== assetBaseUrl) {
+        markPlacedCatalogNodesDirty()
+      }
+      return
     }
     set({ assetBaseUrl })
   },
   setForgeBridgeUrl: (forgeBridgeUrl) => {
+    const prevStoreVal = get().forgeBridgeUrl
+    const prevResolved = getCatalogAssetResolver().forgeBridgeUrl ?? ''
     const trimmed = forgeBridgeUrl.trim()
     if (!trimmed) {
-      configureCatalogAssetResolver({ forgeBridgeUrl: '' })
+      const next = configureCatalogAssetResolver({ forgeBridgeUrl: '' })
       set({ forgeBridgeUrl: '' })
+      if ((next.forgeBridgeUrl ?? '') !== prevResolved || prevStoreVal !== '') {
+        markPlacedCatalogNodesDirty()
+      }
       return
     }
-    if (isSafeHttpUrl(trimmed)) {
-      configureCatalogAssetResolver({ forgeBridgeUrl: trimmed })
+    if (isSafeBridgeUrl(trimmed)) {
+      const next = configureCatalogAssetResolver({ forgeBridgeUrl: trimmed })
+      set({ forgeBridgeUrl })
+      if ((next.forgeBridgeUrl ?? '') !== prevResolved || prevStoreVal !== forgeBridgeUrl) {
+        markPlacedCatalogNodesDirty()
+      }
+      return
     }
     set({ forgeBridgeUrl })
   },

@@ -3,7 +3,7 @@
  * Strictly framework-free pure TypeScript.
  */
 
-import { getRecipeById } from './forge-client'
+import { getRecipeById, sanitizeRecipeParams } from './forge-client'
 import { getSkuByCode } from './search'
 import { computeSiteBuiltMaterials, getRecipeBuildMode } from './site-built-materials'
 import { CATALOG_TRADES, type CatalogSceneNodeLike, type CatalogTrade } from './types'
@@ -114,7 +114,6 @@ export function buildCatalogBom(
     if (!Number.isFinite(entry.quantity) || entry.quantity <= 0) return
     const roundedPrice = round2(Number.isFinite(entry.unitPriceUsd) && entry.unitPriceUsd >= 0 ? entry.unitPriceUsd : 0)
     const normalizedTrade: CatalogTrade = VALID_TRADE_SET.has(entry.trade) ? entry.trade : 'structural'
-    itemCount += entry.quantity
     const trimmedSku = entry.sku.trim()
     const trimmedMfr = entry.manufacturer.trim()
     const trimmedUom = entry.unitOfMeasure.trim()
@@ -178,17 +177,13 @@ export function buildCatalogBom(
 
     // Site-built assemblies automatically explode into real purchasable raw material lines
     if (isExplicitSiteBuilt && customRecipe) {
-      const mergedParams: Record<string, number> = { ...customRecipe.defaultParams }
-      if (node.customParams && typeof node.customParams === 'object') {
-        for (const [k, v] of Object.entries(node.customParams)) {
-          if (typeof v === 'number' && Number.isFinite(v)) mergedParams[k] = v
-        }
-      }
+      const mergedParams = sanitizeRecipeParams(customRecipe, node.customParams)
       const takeoff = computeSiteBuiltMaterials(customRecipe.id, mergedParams, qty)
       if (takeoff.lines.length === 0) {
         unknownNodeIds.push(node.id)
         continue
       }
+      itemCount += qty
       for (const mat of takeoff.lines) {
         addBucket({
           sku: mat.sku,
@@ -209,6 +204,7 @@ export function buildCatalogBom(
       continue
     }
 
+    itemCount += qty
     const baseUnitPrice = rec ? rec.estUnitPriceUsd : 0
     const unitPrice =
       typeof node.unitPriceOverrideUsd === 'number' && Number.isFinite(node.unitPriceOverrideUsd) && node.unitPriceOverrideUsd >= 0

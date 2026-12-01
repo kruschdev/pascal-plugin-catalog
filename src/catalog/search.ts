@@ -303,6 +303,24 @@ function safeDecodeForChecks(raw: string): string | null {
   }
 }
 
+function hasLiteralDotSegment(pathPart: string): boolean {
+  const segs = pathPart.split('/').filter(Boolean)
+  return segs.some((seg) => seg === '.' || seg === '..')
+}
+
+function hasDotSegment(pathPart: string): boolean {
+  if (hasLiteralDotSegment(pathPart)) return true
+  let cur = pathPart
+  for (let pass = 0; pass < 3; pass++) {
+    const decoded = safeDecodeForChecks(cur)
+    if (decoded === null) return true
+    if (hasLiteralDotSegment(decoded) || decoded.includes('\\')) return true
+    if (decoded === cur) return false
+    cur = decoded
+  }
+  return safeDecodeForChecks(cur) !== cur
+}
+
 function hasUnsafePathChars(raw: string): boolean {
   if (CONTROL_CHAR_RE.test(raw) || raw.includes('\\') || raw.includes('..')) return true
   let cur = raw
@@ -310,25 +328,36 @@ function hasUnsafePathChars(raw: string): boolean {
     const decoded = safeDecodeForChecks(cur)
     if (decoded === null) return true
     if (CONTROL_CHAR_RE.test(decoded) || decoded.includes('\\') || decoded.includes('..')) return true
-    if (decoded === cur) break
+    if (decoded === cur) return false
     cur = decoded
   }
-  return false
+  // Reject >3-pass nested percent-encoding (e.g. %2525252e%2525252e)
+  return safeDecodeForChecks(cur) !== cur
 }
 
 /**
- * Validate an `http:` or `https:` URL with no control characters, traversal segments, or embedded credentials.
+ * Validate an `http:` or `https:` URL with no control characters, internal whitespace,
+ * dot/traversal segments, or embedded credentials.
  */
 export function isSafeHttpUrl(raw: string): boolean {
   const trimmed = String(raw ?? '').trim()
-  if (!trimmed || hasUnsafePathChars(trimmed)) {
+  if (!trimmed || /\s/.test(trimmed) || hasUnsafePathChars(trimmed)) {
     return false
+  }
+  const schemeEnd = trimmed.indexOf('://')
+  if (schemeEnd > 0) {
+    const afterAuth = trimmed.slice(schemeEnd + 3)
+    const slashIdx = afterAuth.indexOf('/')
+    if (slashIdx >= 0) {
+      const rawPathOnly = afterAuth.slice(slashIdx).split(/[?#]/, 1)[0] ?? ''
+      if (hasDotSegment(rawPathOnly)) return false
+    }
   }
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
     if (parsed.username || parsed.password) return false
-    if (hasUnsafePathChars(parsed.pathname)) return false
+    if (hasUnsafePathChars(parsed.pathname) || hasDotSegment(parsed.pathname)) return false
     return true
   } catch {
     return false
@@ -336,20 +365,37 @@ export function isSafeHttpUrl(raw: string): boolean {
 }
 
 /**
+ * Validate a `solidcraft-glb-forge` HTTP bridge base URL: must be a safe `http:` or `https:` URL
+ * with no query string (`?`) or fragment (`#`).
+ */
+export function isSafeBridgeUrl(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim()
+  return isSafeHttpUrl(trimmed) && !trimmed.includes('?') && !trimmed.includes('#')
+}
+
+/**
  * Validate an `assetBaseUrl`: permits only safe root-relative (`/assets/...`),
  * dot-relative (`./skus/...`), or `http:`/`https:` URLs (blocks `javascript:`, `data:`,
- * `file:`, protocol-relative `//`, query/fragment `?`/`#`, backslashes, control chars, and `..` traversal).
+ * `file:`, protocol-relative `//`, query/fragment `?`/`#`, internal whitespace,
+ * backslashes, control chars, `.` segments, and `..` traversal).
  */
 export function isSafeAssetBaseUrl(raw: string): boolean {
   const trimmed = String(raw ?? '').trim()
-  if (!trimmed || trimmed.includes('?') || trimmed.includes('#') || hasUnsafePathChars(trimmed)) {
+  if (
+    !trimmed ||
+    /\s/.test(trimmed) ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    hasUnsafePathChars(trimmed)
+  ) {
     return false
   }
   if (trimmed.startsWith('/')) {
-    return !trimmed.startsWith('//')
+    return !trimmed.startsWith('//') && !hasDotSegment(trimmed)
   }
   if (trimmed.startsWith('./')) {
-    return true
+    const rest = trimmed.slice(2)
+    return rest.replace(/\/+$/, '').length > 0 && !hasDotSegment(rest)
   }
   return isSafeHttpUrl(trimmed)
 }
@@ -386,9 +432,11 @@ export function resolveSkuModelUrl(
   const segments = rel.split('/')
   if (
     !rel ||
+    /\s/.test(rel) ||
     rel.includes('?') ||
     rel.includes('#') ||
     hasUnsafePathChars(rel) ||
+    hasDotSegment(rel) ||
     SCHEME_PREFIX_RE.test(rel) ||
     segments.some((seg) => !seg || seg === '.' || seg === '..')
   ) {
@@ -396,6 +444,20 @@ export function resolveSkuModelUrl(
   }
   if (isRootRelative) {
     return `/${rel}`
+  }
+  const hasExplicitCustomBase =
+    typeof config.assetBaseUrl === 'string' &&
+    isSafeAssetBaseUrl(config.assetBaseUrl) &&
+    sanitizeAssetBaseUrl(config.assetBaseUrl) !== DEFAULT_ASSET_BASE_URL
+  if (
+    !hasExplicitCustomBase &&
+    !isBuiltinSkuCode(sku.sku) &&
+    typeof config.forgeBridgeUrl === 'string' &&
+    isSafeBridgeUrl(config.forgeBridgeUrl)
+  ) {
+    const cleanBridge = config.forgeBridgeUrl.trim().replace(/\/+$/, '')
+    const bridgeRel = rel.replace(/^skus\/+/i, '')
+    return `${cleanBridge}/skus/${bridgeRel}`
   }
   const normalizedBase = sanitizeAssetBaseUrl(config.assetBaseUrl)
   return `${normalizedBase}${rel}`
@@ -408,7 +470,6 @@ const CEILING_MOUNTED_RECIPES = new Set([
   'lighting-recessed-can',
   'lighting-ceiling-fan',
   'lighting-track-bar',
-  'door-garage-opener',
 ])
 
 const UNDER_CABINET_OR_UPPER_RECIPES = new Set([
@@ -426,8 +487,9 @@ const WALL_SCONCE_RECIPES = new Set([
  * Resolve realistic architectural Y mount elevation (meters AFF) for a catalog SKU recipe
  * so ceiling chandeliers/pendants/fans hang flush from the ceiling (without punching through
  * low ceilings), under-cabinet LED bars and upper wall cabinets mount at 1.38 m AFF, sconces
- * mount at eye level, garage safety sensors mount at 6" AFF (0.152 m), and EVSE/breaker panels
- * mount at 1.22 m AFF instead of dropping on the floor at y = 0.
+ * mount at eye level, EVSE/breaker panels mount at 1.22 m AFF, and threshold-grounded garage
+ * door assemblies (`door-garage-sectional`, `door-garage-opener`, `door-garage-safety-sensors`)
+ * share `y = 0`.
  */
 export function resolveDefaultMountElevationM(
   recipeId: string | undefined,
@@ -459,9 +521,6 @@ export function resolveDefaultMountElevationM(
   ) {
     return 1.22
   }
-  if (id === 'door-garage-safety-sensors') {
-    return 0.152
-  }
   if (id.startsWith('window-')) {
     return 0.91
   }
@@ -473,11 +532,31 @@ export type SceneNodeLikeMinimal = {
   readonly type?: string
   readonly name?: string
   readonly parentId?: string | null
+  readonly wallId?: string | null
+  readonly level?: number
   readonly height?: number
   readonly width?: number
   readonly start?: readonly [number, number]
   readonly end?: readonly [number, number]
   readonly position?: readonly [number, number, number]
+}
+
+function resolveWallLevelId(
+  nodes: Readonly<Record<string, SceneNodeLikeMinimal>>,
+  wall: SceneNodeLikeMinimal,
+): string | null {
+  let curId: string | null | undefined = wall.parentId
+  const visited = new Set<string>()
+  let depth = 0
+  while (curId && !visited.has(curId) && depth < 32) {
+    visited.add(curId)
+    const ancestor = nodes[curId]
+    if (!ancestor) return curId
+    if (ancestor.type === 'level') return ancestor.id ?? curId
+    curId = ancestor.parentId
+    depth += 1
+  }
+  return null
 }
 
 /**
@@ -489,7 +568,7 @@ export function resolveLevelCeilingHeightM(
 ): number {
   const wallHeights: number[] = []
   for (const n of Object.values(nodes)) {
-    if (n.type === 'wall' && (!levelId || n.parentId === levelId)) {
+    if (n.type === 'wall' && (!levelId || resolveWallLevelId(nodes, n) === levelId)) {
       const h = Number(n.height)
       if (Number.isFinite(h) && h >= 2.1 && h <= 8) wallHeights.push(h)
     }
@@ -514,8 +593,8 @@ export type DoorwayClearanceConflict = {
 }
 
 /**
- * Check whether placing an object footprint `(x, z, widthM, depthM)` at elevation `mountY`
- * intrudes into any door opening's egress/swing clearance zone on `levelId`.
+ * Check whether placing an unrotated object footprint `(x, z, widthM, depthM)` with yaw `rotationRad`
+ * at elevation `mountY` intrudes into any door opening's egress/swing clearance zone on `levelId`.
  * Overhead fixtures clearing the door's head height (`mountY >= doorH`) are exempt.
  */
 export function findDoorwayClearanceConflict(
@@ -526,21 +605,31 @@ export function findDoorwayClearanceConflict(
   widthM = 0.6,
   depthM = 0.6,
   mountY = 0,
+  rotationRad = 0,
 ): DoorwayClearanceConflict | null {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return null
 
   const safeW = Number.isFinite(widthM) && widthM > 0 ? widthM : 0.6
   const safeD = Number.isFinite(depthM) && depthM > 0 ? depthM : 0.6
   const safeMountY = Number.isFinite(mountY) ? mountY : 0
+  const safeRot = Number.isFinite(rotationRad) ? rotationRad : 0
+  const cosR = Math.cos(safeRot)
+  const sinR = Math.sin(safeRot)
+  // Item local +X (width) & +Z (depth) unit vectors in world XZ (matching Three.js Y-up rotation)
+  const wxX = cosR
+  const wxZ = -sinR
+  const wzX = sinR
+  const wzZ = cosR
 
   for (const n of Object.values(nodes)) {
     if (n.type !== 'door') continue
     const doorH = Number.isFinite(Number(n.height)) && Number(n.height) > 0.5 ? Number(n.height) : 2.05
     if (safeMountY >= doorH) continue
 
-    const wall = n.parentId ? nodes[n.parentId] : undefined
+    const hostWallId = n.wallId ?? n.parentId
+    const wall = hostWallId ? nodes[hostWallId] : undefined
     if (!wall || wall.type !== 'wall') continue
-    if (levelId && wall.parentId && wall.parentId !== levelId) continue
+    if (levelId && resolveWallLevelId(nodes, wall) !== levelId) continue
     if (
       !Array.isArray(wall.start) ||
       wall.start.length < 2 ||
@@ -579,8 +668,8 @@ export function findDoorwayClearanceConflict(
     const projAlong = Math.abs(relX * ux + relZ * uz)
     const projPerp = Math.abs(relX * nx + relZ * nz)
 
-    const halfAlong = (safeW * Math.abs(ux) + safeD * Math.abs(uz)) * 0.5
-    const halfPerp = (safeW * Math.abs(nx) + safeD * Math.abs(nz)) * 0.5
+    const halfAlong = (safeW * Math.abs(wxX * ux + wxZ * uz) + safeD * Math.abs(wzX * ux + wzZ * uz)) * 0.5
+    const halfPerp = (safeW * Math.abs(wxX * nx + wxZ * nz) + safeD * Math.abs(wzX * nx + wzZ * nz)) * 0.5
     const alongLimit = doorW * 0.5 + halfAlong + 0.12
     const perpLimit = 0.92 + halfPerp
     if (projAlong < alongLimit && projPerp < perpLimit) {

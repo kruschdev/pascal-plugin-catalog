@@ -24,18 +24,21 @@ import {
   type CatalogTrade,
   checkForgeBridgeHealth,
   computeSiteBuiltMaterials,
+  DEFAULT_ASSET_BASE_URL,
   estimateRecipeBoundsMm,
   findDoorwayClearanceConflict,
   forgeCustomItemOnBridge,
   getCatalogFacets,
   getRecipeById,
   isSafeAssetBaseUrl,
+  isSafeBridgeUrl,
   isSafeHttpUrl,
   type RecipeParamSpec,
   registerRealWorldSkuOnBridge,
   resolveDefaultMountElevationM,
   resolveLevelCeilingHeightM,
   resolveSkuBoundsMeters,
+  sanitizeAssetBaseUrl,
   searchRecipes,
   searchSkus,
   TRADE_COLORS,
@@ -73,12 +76,149 @@ const COMMON_SUPPLY_HOUSES = [
   'Direct Manufacturer Spec Sheet',
 ] as const
 
-function activeLevelOf(nodes: Readonly<Record<string, AnyNode>>, selectedLevelId: string | null): string | null {
-  if (selectedLevelId && nodes[selectedLevelId]) return selectedLevelId
-  for (const n of Object.values(nodes)) {
-    if (n.type === 'level') return n.id
+export function activeLevelOf(
+  nodes: Readonly<Record<string, AnyNode>>,
+  selectedLevelId: string | null,
+): string | null {
+  if (selectedLevelId && nodes[selectedLevelId]?.type === 'level') {
+    return selectedLevelId
   }
-  return null
+  const levels = Object.values(nodes).filter(
+    (n): n is Extract<AnyNode, { type: 'level' }> => n?.type === 'level',
+  )
+  if (levels.length === 0) return null
+  levels.sort((a, b) => {
+    const la = typeof a.level === 'number' && Number.isFinite(a.level) ? a.level : 0
+    const lb = typeof b.level === 'number' && Number.isFinite(b.level) ? b.level : 0
+    return la - lb || String(a.id).localeCompare(String(b.id))
+  })
+  return levels[0]?.id ?? null
+}
+
+export function resolveLevelWorldTransform(
+  nodes: Readonly<Record<string, AnyNode>>,
+  levelId: string | null | undefined,
+  localX = 0,
+  localZ = 0,
+): readonly [number, number, number] {
+  const safeX = Number.isFinite(localX) ? localX : 0
+  const safeZ = Number.isFinite(localZ) ? localZ : 0
+  if (!levelId) return [Number(safeX.toFixed(3)), 0, Number(safeZ.toFixed(3))]
+  const target = nodes[levelId] as
+    | {
+        id?: string
+        type?: string
+        parentId?: string | null
+        level?: number
+        baseElevation?: number
+        elevation?: number
+        height?: number
+      }
+    | undefined
+  if (!target || target.type !== 'level') {
+    return [Number(safeX.toFixed(3)), 0, Number(safeZ.toFixed(3))]
+  }
+
+  const buildings = Object.values(nodes).filter(
+    (n): n is Extract<AnyNode, { type: 'building' }> => n?.type === 'building',
+  )
+  const findBuildingId = (lvlId: string, parentId?: string | null): string | null => {
+    if (parentId && nodes[parentId]?.type === 'building') return parentId
+    const owner = buildings.find((b) => Array.isArray(b.children) && b.children.includes(lvlId as never))
+    return owner?.id ?? null
+  }
+
+  const targetBuildingId = findBuildingId(levelId, target.parentId)
+  const siblingLevels = Object.entries(nodes)
+    .filter(([, n]) => n?.type === 'level')
+    .map(([key, n]) => {
+      const rec = n as {
+        id?: string
+        parentId?: string | null
+        level?: number
+        baseElevation?: number
+        elevation?: number
+        height?: number
+      }
+      const id = rec.id ?? key
+      return {
+        id,
+        buildingId: findBuildingId(id, rec.parentId),
+        ordinal: typeof rec.level === 'number' && Number.isFinite(rec.level) ? rec.level : 0,
+        baseElevation:
+          typeof rec.baseElevation === 'number' && Number.isFinite(rec.baseElevation)
+            ? rec.baseElevation
+            : typeof rec.elevation === 'number' && Number.isFinite(rec.elevation)
+              ? rec.elevation
+              : 0,
+        height: typeof rec.height === 'number' && Number.isFinite(rec.height) && rec.height > 0 ? rec.height : 2.5,
+      }
+    })
+    .filter((entry) => entry.buildingId === targetBuildingId)
+    .sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id))
+
+  let stackedBaseY = 0
+  for (const entry of siblingLevels) {
+    stackedBaseY += entry.baseElevation
+    if (entry.id === levelId) break
+    stackedBaseY += entry.height
+  }
+
+  let worldX = safeX
+  let worldZ = safeZ
+  let buildingY = 0
+  if (targetBuildingId) {
+    const bldg = nodes[targetBuildingId] as
+      | {
+          position?: readonly [number, number, number]
+          rotation?: number | readonly [number, number, number]
+          elevation?: number
+          parentId?: string | null
+        }
+      | undefined
+    const bRot =
+      typeof bldg?.rotation === 'number' && Number.isFinite(bldg.rotation)
+        ? bldg.rotation
+        : Array.isArray(bldg?.rotation) && Number.isFinite(bldg.rotation[1])
+          ? bldg.rotation[1]
+          : 0
+    if (bRot !== 0) {
+      const cos = Math.cos(bRot)
+      const sin = Math.sin(bRot)
+      const rx = worldX * cos + worldZ * sin
+      const rz = -worldX * sin + worldZ * cos
+      worldX = rx
+      worldZ = rz
+    }
+    if (Array.isArray(bldg?.position)) {
+      if (Number.isFinite(bldg.position[0])) worldX += bldg.position[0]
+      if (Number.isFinite(bldg.position[1])) buildingY += bldg.position[1]
+      if (Number.isFinite(bldg.position[2])) worldZ += bldg.position[2]
+    } else if (typeof bldg?.elevation === 'number' && Number.isFinite(bldg.elevation)) {
+      buildingY += bldg.elevation
+    }
+    if (bldg?.parentId) {
+      const site = nodes[bldg.parentId] as { position?: readonly [number, number, number] } | undefined
+      if (Array.isArray(site?.position)) {
+        if (Number.isFinite(site.position[0])) worldX += site.position[0]
+        if (Number.isFinite(site.position[1])) buildingY += site.position[1]
+        if (Number.isFinite(site.position[2])) worldZ += site.position[2]
+      }
+    }
+  }
+
+  return [
+    Number(worldX.toFixed(3)),
+    Number((stackedBaseY + buildingY).toFixed(3)),
+    Number(worldZ.toFixed(3)),
+  ]
+}
+
+export function resolveLevelWorldElevationM(
+  nodes: Readonly<Record<string, AnyNode>>,
+  levelId: string | null | undefined,
+): number {
+  return resolveLevelWorldTransform(nodes, levelId, 0, 0)[1]
 }
 
 const inputStyle = {
@@ -229,7 +369,7 @@ export default function CatalogHostPanel() {
 
   const activeLevelId = useMemo(() => activeLevelOf(nodes, selectedLevelId), [nodes, selectedLevelId])
   const assetUrlValid = isSafeAssetBaseUrl(assetBaseUrl)
-  const bridgeUrlValid = isSafeHttpUrl(forgeBridgeUrl)
+  const bridgeUrlValid = isSafeBridgeUrl(forgeBridgeUrl)
   const placementRotationRad = Number((((Number.isFinite(placeRotDeg) ? placeRotDeg : 0) * Math.PI) / 180).toFixed(4))
 
   const computePlacementCoords = (
@@ -245,16 +385,12 @@ export default function CatalogHostPanel() {
     if (Number.isFinite(parsedX) && Number.isFinite(parsedZ)) {
       return [Number(parsedX.toFixed(2)), mountY, Number(parsedZ.toFixed(2))]
     }
-    // Auto-grid fallback: scope item count to target level and nudge past doorway swings with rotated bounds
+    // Auto-grid fallback: scope item count to target level and nudge past doorway swings with oriented bounds
     const count = Object.values(liveNodes).filter(
       (n) => String(n.type) === 'catalog:sku-item' && (!levelId || n.parentId === levelId),
     ).length
     const wM = boundsMeters?.[0] ?? 0.6
     const dM = boundsMeters?.[2] ?? 0.6
-    const cos = Math.abs(Math.cos(placementRotationRad))
-    const sin = Math.abs(Math.sin(placementRotationRad))
-    const rotWM = wM * cos + dM * sin
-    const rotDM = wM * sin + dM * cos
     const hasFixedX = Number.isFinite(parsedX)
     const hasFixedZ = Number.isFinite(parsedZ)
     for (let attempt = 0; attempt < 18; attempt++) {
@@ -270,9 +406,10 @@ export default function CatalogHostPanel() {
         levelId,
         candX,
         candZ,
-        rotWM,
-        rotDM,
+        wM,
+        dM,
         mountY,
+        placementRotationRad,
       )
       if (!conflict) return [candX, mountY, candZ]
     }
@@ -298,8 +435,11 @@ export default function CatalogHostPanel() {
   }
 
   const handleFocusCoords = () => {
-    const x = placeX.trim() !== '' && Number.isFinite(Number(placeX)) ? Number(placeX) : 0
-    const z = placeZ.trim() !== '' && Number.isFinite(Number(placeZ)) ? Number(placeZ) : 0
+    const liveNodes = useScene.getState().nodes
+    const levelId = activeLevelOf(liveNodes, useViewer.getState().selection.levelId)
+    const localX = placeX.trim() !== '' && Number.isFinite(Number(placeX)) ? Number(placeX) : 0
+    const localZ = placeZ.trim() !== '' && Number.isFinite(Number(placeZ)) ? Number(placeZ) : 0
+    const [x, elevY, z] = resolveLevelWorldTransform(liveNodes, levelId, localX, localZ)
     const rad = placementRotationRad
     const fwdX = Math.sin(rad)
     const fwdZ = Math.cos(rad)
@@ -310,25 +450,33 @@ export default function CatalogHostPanel() {
       pose: {
         position: [
           Number((x + fwdX * 5.4 + rightX * 1.6).toFixed(2)),
-          3.15,
+          Number((elevY + 3.15).toFixed(2)),
           Number((z + fwdZ * 5.4 + rightZ * 1.6).toFixed(2)),
         ],
-        target: [Number(x.toFixed(2)), 1.35, Number(z.toFixed(2))],
+        target: [Number(x.toFixed(2)), Number((elevY + 1.35).toFixed(2)), Number(z.toFixed(2))],
       },
     })
   }
 
   const handlePlace = (skuRec: CatalogSkuRecord) => {
+    if (!isForging) {
+      fetchAbortRef.current?.abort()
+    }
     const liveNodes = useScene.getState().nodes
     const levelId = activeLevelOf(liveNodes, useViewer.getState().selection.levelId)
     if (!levelId) {
       setForgeError('Create or select a building level before placing catalog items.')
       return
     }
-    if (assetBaseUrl.trim() && !assetUrlValid) {
+    const trimmedAssetBaseUrl = assetBaseUrl.trim()
+    if (trimmedAssetBaseUrl && !assetUrlValid) {
       setForgeError('Enter a valid Asset Base URL (/assets/skus/ or http(s)://...) before placing.')
       return
     }
+    const shouldOverrideAssetBaseUrl =
+      trimmedAssetBaseUrl !== '' &&
+      assetUrlValid &&
+      sanitizeAssetBaseUrl(trimmedAssetBaseUrl) !== DEFAULT_ASSET_BASE_URL
     try {
       setForgeError(null)
       const bounds = resolveSkuBoundsMeters(skuRec)
@@ -342,7 +490,7 @@ export default function CatalogHostPanel() {
           rotation: placementRotationRad,
           quantity: 1,
           roomName: defaultRoomName,
-          ...(assetUrlValid ? { assetBaseUrlOverride: assetBaseUrl } : {}),
+          ...(shouldOverrideAssetBaseUrl ? { assetBaseUrlOverride: trimmedAssetBaseUrl } : {}),
         },
         { activeLevelId: levelId } as Parameters<typeof catalogAgentOperations.catalog_place_sku>[2],
       )
@@ -367,6 +515,7 @@ export default function CatalogHostPanel() {
     const health = await checkForgeBridgeHealth(forgeBridgeUrl, fetch, signal)
     if (!mountedRef.current || signal.aborted || fetchAbortRef.current?.signal !== signal) return
     if (health.ok) {
+      setForgeBridgeUrl(forgeBridgeUrl)
       const totalTemplates = health.recipesCount ?? allManufacturedCount + siteBuiltRecipes.length
       setForgeStatus(`Bridge online (${totalTemplates} templates · ${health.customForgedCount ?? 0} cached)`)
     } else {
@@ -412,6 +561,9 @@ export default function CatalogHostPanel() {
     let canonicalCsi = regCsi.trim() || '00 00 00'
     let bridgeStatusPrefix: string | null = null
 
+    if (!useBridge) {
+      fetchAbortRef.current?.abort()
+    }
     if (useBridge) {
       if (!bridgeUrlValid) {
         setForgeError('Enter a valid http:// or https:// Forge Bridge URL first.')
@@ -439,6 +591,7 @@ export default function CatalogHostPanel() {
           signal,
         )
         if (!mountedRef.current || signal.aborted) return
+        setForgeBridgeUrl(forgeBridgeUrl)
         customModelUrl = res.modelUrl
         if (
           Array.isArray(res.dimensionsMm) &&
@@ -522,6 +675,9 @@ export default function CatalogHostPanel() {
     let customDimensionsMm: [number, number, number] | undefined
     let bridgeStatusPrefix: string | null = null
 
+    if (!useBridge) {
+      fetchAbortRef.current?.abort()
+    }
     if (useBridge) {
       if (!bridgeUrlValid) {
         setForgeError('Enter a valid http:// or https:// Forge Bridge URL first.')
@@ -542,6 +698,7 @@ export default function CatalogHostPanel() {
           signal,
         )
         if (!mountedRef.current || signal.aborted) return
+        setForgeBridgeUrl(forgeBridgeUrl)
         customModelUrl = forged.modelUrl
         if (
           Array.isArray(forged.dimensionsMm) &&
@@ -789,7 +946,7 @@ export default function CatalogHostPanel() {
               title="GLB Base URL (local path, CDN, or http://127.0.0.1:4895/skus/)"
               style={{
                 ...inputStyle,
-                borderColor: assetUrlValid ? undefined : '#f87171',
+                borderColor: !assetBaseUrl.trim() || assetUrlValid ? undefined : '#f87171',
               }}
             />
           </div>
@@ -872,7 +1029,7 @@ export default function CatalogHostPanel() {
               value={forgeBridgeUrl}
               onChange={(e) => setForgeBridgeUrl(e.target.value)}
               placeholder="http://127.0.0.1:4895"
-              style={{ ...inputStyle, borderColor: bridgeUrlValid ? undefined : '#f87171' }}
+              style={{ ...inputStyle, borderColor: !forgeBridgeUrl.trim() || bridgeUrlValid ? undefined : '#f87171' }}
             />
             <button
               type="button"
@@ -1103,7 +1260,7 @@ export default function CatalogHostPanel() {
               value={forgeBridgeUrl}
               onChange={(e) => setForgeBridgeUrl(e.target.value)}
               placeholder="http://127.0.0.1:4895"
-              style={{ ...inputStyle, borderColor: bridgeUrlValid ? undefined : '#f87171' }}
+              style={{ ...inputStyle, borderColor: !forgeBridgeUrl.trim() || bridgeUrlValid ? undefined : '#f87171' }}
             />
             <button
               type="button"

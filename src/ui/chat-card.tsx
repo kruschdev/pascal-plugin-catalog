@@ -16,6 +16,9 @@ export default function CatalogChatCard({ toolName, output, state }: ChatToolCar
   const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData)
     ? (rawData as Record<string, unknown>)
     : undefined
+  const errorText = typeof output?.error === 'string' && output.error.trim() ? output.error.trim() : null
+  const errorCode = typeof output?.code === 'string' && output.code.trim() ? output.code.trim() : null
+  const hasError = Boolean(errorText || errorCode || state === 'error')
   const sku = typeof data?.sku === 'string' ? data.sku : typeof data?.newSku === 'string' ? data.newSku : null
   const name = typeof data?.name === 'string' ? data.name : null
   const count = safeFinite(data?.count)
@@ -39,7 +42,9 @@ export default function CatalogChatCard({ toolName, output, state }: ChatToolCar
       style={{
         padding: 10,
         borderRadius: 8,
-        border: '1px solid var(--border, rgba(56,189,248,0.35))',
+        border: hasError
+          ? '1px solid rgba(248,113,113,0.5)'
+          : '1px solid var(--border, rgba(56,189,248,0.35))',
         background: 'rgba(15,23,42,0.45)',
         fontSize: 12,
         display: 'flex',
@@ -49,8 +54,25 @@ export default function CatalogChatCard({ toolName, output, state }: ChatToolCar
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
         <span>{toolName}</span>
-        <span style={{ fontSize: 11, opacity: 0.72 }}>{state}</span>
+        <span style={{ fontSize: 11, opacity: 0.72, color: hasError ? '#f87171' : undefined }}>{state}</span>
       </div>
+      {(errorText || errorCode) && (
+        <div
+          style={{
+            padding: '5px 7px',
+            borderRadius: 5,
+            background: 'rgba(248,113,113,0.14)',
+            border: '1px solid rgba(248,113,113,0.35)',
+            color: '#fca5a5',
+            fontSize: 11.5,
+          }}
+        >
+          {errorCode && (
+            <code style={{ fontWeight: 700, marginRight: errorText ? 6 : 0 }}>[{errorCode}]</code>
+          )}
+          {errorText}
+        </div>
+      )}
       {output?.text && <div style={{ opacity: 0.85 }}>{output.text}</div>}
       {(sku || buildMode === 'site-built') && (
         <div style={{ fontWeight: 700, color: '#38bdf8', fontFamily: 'ui-monospace, monospace' }}>

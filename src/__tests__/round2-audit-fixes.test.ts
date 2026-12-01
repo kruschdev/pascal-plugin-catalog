@@ -69,9 +69,10 @@ describe('Round 2 /audit-fix regression suite (@kruschdev/pascal-plugin-catalog)
     )
   })
 
-  test('B-02: resolveDefaultMountElevationM handles breaker panels, garage safety sensors, and low ceilings without punch-through', () => {
+  test('B-02: resolveDefaultMountElevationM handles breaker panels, threshold-grounded garage hardware, and low ceilings without punch-through', () => {
     expect(resolveDefaultMountElevationM('electrical-breaker-panel-200a', 0.8, 2.8)).toBe(1.22)
-    expect(resolveDefaultMountElevationM('door-garage-safety-sensors', 0.08, 2.8)).toBe(0.152)
+    expect(resolveDefaultMountElevationM('door-garage-safety-sensors', 0.08, 2.8)).toBe(0)
+    expect(resolveDefaultMountElevationM('door-garage-opener', 2.58, 2.8)).toBe(0)
     // 0.9m chandelier on 2.4m ceiling must mount at 1.5m (top = 2.4m <= 2.4m, never 1.85m punching 35cm through ceiling)
     const lowCeilY = resolveDefaultMountElevationM('lighting-chandelier-linear', 0.9, 2.4)
     expect(lowCeilY).toBeCloseTo(1.5, 3)

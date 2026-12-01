@@ -27,7 +27,6 @@ export const catalogInspectorExtensions: InspectorExtension[] = [
 
 export const catalogSkuItemDefinition: AnyNodeDefinition = {
   ...catalogSkuItemRenderDefinition,
-  snapProfile: 'item' as const,
   parametrics: catalogSkuItemParametrics,
 } as unknown as AnyNodeDefinition
 

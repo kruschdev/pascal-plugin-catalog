@@ -6,3 +6,6 @@ assets/
 *.tgz
 .DS_Store
 .agent/
+GEMINI_INFLIGHT.md
+*.db*
+*task.md

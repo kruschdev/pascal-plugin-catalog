@@ -7,6 +7,8 @@ import type { AnyNode } from '@pascal-app/core'
 import type { AgentContext, AgentOperations, SceneNodes } from '@pascal-app/core/agent-operations'
 import { refuse } from '@pascal-app/core/agent-tools'
 import {
+  CATALOG_TRADES,
+  DEFAULT_ASSET_BASE_URL,
   type CatalogBomResult,
   type CatalogRecipeRecord,
   type CatalogSceneNodeLike,
@@ -34,6 +36,19 @@ import {
   validateCustomRecipeParams,
 } from './catalog'
 
+const VALID_TRADES_SET = new Set<string>(CATALOG_TRADES)
+const CATALOG_METADATA_KEYS = new Set([
+  'manufacturer',
+  'csiDivision',
+  'trade',
+  'recipeId',
+  'dimensionsMm',
+  'pascalSkuId',
+  'retailChannel',
+  'buildMode',
+  'specUrl',
+])
+
 function asRecord(nodes: SceneNodes): Readonly<Record<string, CatalogSceneNodeLike>> {
   return nodes as unknown as Readonly<Record<string, CatalogSceneNodeLike>>
 }
@@ -47,16 +62,17 @@ function resolveLevelId(nodes: SceneNodes, requested: string | undefined, ctx: A
     return isLevelNode(nodes, requested) ? requested : null
   }
   if (isLevelNode(nodes, ctx.activeLevelId)) return ctx.activeLevelId
-  for (const n of Object.values(nodes)) {
-    if ((n as { type?: string }).type === 'level') return (n as { id: string }).id
-  }
-  return null
-}
-
-function rotatedFootprintMeters(widthM: number, depthM: number, rotationRad: number): readonly [number, number] {
-  const cos = Math.abs(Math.cos(rotationRad))
-  const sin = Math.abs(Math.sin(rotationRad))
-  return [widthM * cos + depthM * sin, widthM * sin + depthM * cos]
+  const levels = Object.values(nodes).filter(
+    (n): n is AnyNode & { id: string; type: 'level'; level?: number } =>
+      (n as { type?: string } | undefined)?.type === 'level',
+  )
+  if (levels.length === 0) return null
+  levels.sort((a, b) => {
+    const la = typeof a.level === 'number' && Number.isFinite(a.level) ? a.level : 0
+    const lb = typeof b.level === 'number' && Number.isFinite(b.level) ? b.level : 0
+    return la - lb || String(a.id).localeCompare(String(b.id))
+  })
+  return levels[0]?.id ?? null
 }
 
 function deterministicId(prefix: string, nodes: SceneNodes): string {
@@ -187,7 +203,7 @@ function executeForgeCustomItem(
     safeSpecUrl = input.specUrl.trim()
   }
 
-  const paramCheck = validateCustomRecipeParams(recipe, input.params ?? {})
+  const paramCheck = validateCustomRecipeParams(recipe, input.params === undefined ? {} : input.params)
   if (!paramCheck.ok) {
     refuse('invalid_params', paramCheck.error)
   }
@@ -234,15 +250,15 @@ function executeForgeCustomItem(
     position = [input.position[0], input.position[1], input.position[2]]
   }
 
-  const [rotW, rotD] = rotatedFootprintMeters(dimsMm[0] / 1000, dimsMm[2] / 1000, rotation)
   const doorwayConflict = findDoorwayClearanceConflict(
     rawNodes,
     levelId,
     position[0],
     position[2],
-    rotW,
-    rotD,
+    dimsMm[0] / 1000,
+    dimsMm[2] / 1000,
     position[1],
+    rotation,
   )
 
   let quantity = 1
@@ -309,9 +325,11 @@ function executeForgeCustomItem(
     metadata: {
       manufacturer: resolvedMfr,
       retailChannel: resolvedChannel,
+      ...(input.csiDivision?.trim() ? { csiDivision: input.csiDivision.trim() } : {}),
       trade: recipe.trade,
       recipeId: recipe.id,
       buildMode,
+      dimensionsMm: [...dimsMm],
       ...(safeSpecUrl ? { specUrl: safeSpecUrl } : {}),
     },
     name: displayName,
@@ -474,15 +492,15 @@ export const catalogAgentOperations = {
       }
       position = [input.position[0], input.position[1], input.position[2]]
     }
-    const [rotW, rotD] = rotatedFootprintMeters(boundsMeters[0], boundsMeters[2], rotation)
     const doorwayConflict = findDoorwayClearanceConflict(
       rawNodes,
       levelId,
       position[0],
       position[2],
-      rotW,
-      rotD,
+      boundsMeters[0],
+      boundsMeters[2],
       position[1],
+      rotation,
     )
     let quantity = 1
     if (input.quantity !== undefined) {
@@ -531,6 +549,7 @@ export const catalogAgentOperations = {
         csiDivision: rec.csiDivision,
         trade: rec.trade,
         recipeId: rec.recipeId,
+        dimensionsMm: [...rec.dimensionsMm],
         ...(rec.pascalSkuId ? { pascalSkuId: rec.pascalSkuId } : {}),
       },
       name,
@@ -597,14 +616,25 @@ export const catalogAgentOperations = {
     }
 
     const resolvedName = input.name?.trim() || rec.name
+    const preservedHostMeta: Record<string, unknown> = {}
+    const rawExistingMeta = existing.metadata
+    if (rawExistingMeta && typeof rawExistingMeta === 'object' && !Array.isArray(rawExistingMeta)) {
+      for (const [k, v] of Object.entries(rawExistingMeta)) {
+        if (!CATALOG_METADATA_KEYS.has(k)) {
+          preservedHostMeta[k] = v
+        }
+      }
+    }
     const patch: Record<string, unknown> = {
       sku: rec.sku,
       name: resolvedName,
       metadata: {
+        ...preservedHostMeta,
         manufacturer: rec.manufacturer,
         csiDivision: rec.csiDivision,
         trade: rec.trade,
         recipeId: rec.recipeId,
+        dimensionsMm: [...rec.dimensionsMm],
         ...(rec.pascalSkuId ? { pascalSkuId: rec.pascalSkuId } : {}),
       },
     }
@@ -737,7 +767,13 @@ export const catalogAgentOperations = {
         sampleUrls.push({ sku: rec.sku, url: resolveSkuModelUrl(rec, { assetBaseUrl: normalizedBase }) })
       }
       if (input.applyToExistingNodes && rec && !isSiteBuiltOrDirectCustom) {
-        updates.push({ id: n.id, data: { assetBaseUrlOverride: normalizedBase } as unknown as Partial<AnyNode> })
+        if (normalizedBase === DEFAULT_ASSET_BASE_URL) {
+          if (n.assetBaseUrlOverride !== undefined) {
+            updates.push({ id: n.id, data: { assetBaseUrlOverride: undefined } as unknown as Partial<AnyNode> })
+          }
+        } else {
+          updates.push({ id: n.id, data: { assetBaseUrlOverride: normalizedBase } as unknown as Partial<AnyNode> })
+        }
       }
     }
 
@@ -761,7 +797,39 @@ export const catalogAgentOperations = {
     }
     changes: CatalogOpChanges
   } => {
-    const recipes = searchRecipes(input)
+    let normalizedTrade: string | undefined
+    if (input.trade !== undefined) {
+      if (typeof input.trade !== 'string' || !VALID_TRADES_SET.has(input.trade.trim())) {
+        refuse('invalid_input', `trade must be one of: ${CATALOG_TRADES.join(', ')}.`)
+      }
+      normalizedTrade = input.trade.trim()
+    }
+    let normalizedBuildMode: 'manufactured' | 'site-built' | undefined
+    if (input.buildMode !== undefined) {
+      const bm = typeof input.buildMode === 'string' ? input.buildMode.trim() : ''
+      if (bm !== 'manufactured' && bm !== 'site-built') {
+        refuse('invalid_input', 'buildMode must be "manufactured" or "site-built".')
+      }
+      normalizedBuildMode = bm
+    }
+    let limit = 30
+    if (input.limit !== undefined) {
+      if (
+        typeof input.limit !== 'number' ||
+        !Number.isInteger(input.limit) ||
+        input.limit < 1 ||
+        input.limit > 101
+      ) {
+        refuse('invalid_input', 'limit must be an integer between 1 and 101.')
+      }
+      limit = input.limit
+    }
+    const recipes = searchRecipes({
+      ...input,
+      trade: normalizedTrade,
+      buildMode: normalizedBuildMode,
+      limit,
+    })
     return {
       result: {
         count: recipes.length,
@@ -809,6 +877,12 @@ export const catalogAgentOperations = {
       refuse(
         'site_built_not_manufactured',
         `Recipe "${recipe.id}" is a site-built assembly that explodes into raw materials. Use catalog_forge_custom_item instead of catalog_register_real_sku.`,
+      )
+    }
+    if (typeof input.name !== 'string' || !isRealGroundingValue(input.name, 4)) {
+      refuse(
+        'invalid_input',
+        'name must be a descriptive real-world product name of at least 4 characters (not a placeholder).',
       )
     }
     if (typeof input.unitPriceOverrideUsd !== 'number' || !Number.isFinite(input.unitPriceOverrideUsd) || input.unitPriceOverrideUsd < 0) {

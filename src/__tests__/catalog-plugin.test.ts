@@ -97,6 +97,8 @@ describe('Three.js Render Entry & Grounded Proxy Geometry', () => {
       rotation: Math.PI / 2,
     })
     const group = buildCatalogSkuItemGeometry(node)
+    expect(group.position.toArray()).toEqual([0, 0, 0])
+    expect(group.rotation.y).toBe(0)
     group.updateMatrixWorld(true)
     const box = new Box3().setFromObject(group)
     expect(Number.isFinite(box.min.y)).toBe(true)

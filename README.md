@@ -16,7 +16,7 @@ I built `@kruschdev/pascal-plugin-catalog` as a standalone Pascal Editor Plugin 
 - **Precision 3D Placement Controls**: `CatalogHostPanel` includes `Place X`, `Place Z`, a `0° / 90° / 180° / 270°` yaw rotation selector, and a `Focus` camera button (`emitter.emit('camera-controls:frame', ...)`) so you can inspect rough openings, orient doors/hardware flush with walls, and verify mounted assemblies live in 3D.
 - **Zero-Bloat Configurable GLB Resolution**: Ships only the lightweight typed SKU + recipe manifests (`src/catalog/sku-manifest.ts`, `src/catalog/recipes-manifest.ts`), while resolving actual `.glb` binaries at runtime via `configureCatalogAssetResolver({ assetBaseUrl, forgeBridgeUrl })` (defaults to `/assets/skus/` and `http://127.0.0.1:4895`, works with Cloudflare R2/S3 CDNs or the local `solidcraft-glb-forge` HTTP bridge) with an instant grounded (`y = 0`) dimension-accurate architectural proxy box while loading.
 - **Full Pascal Plugin API v1 Surface**:
-  - `.`: `catalogPlugin` (`catalog:sku-item` + Inspector live size/brand swap, supplier provenance, and site-built raw material breakdown card), `catalogHostPanel` (3-tab rail: `Catalog (678)`, `+ Real SKU`, and `Site-Built (16)`), `catalogScheduleView` (multi-trade CSI-coded procurement BOM with automatic site-built raw material explosion + formula-safe CSV export), and `catalogChatExtension` (`/sku`, `/sku-custom`, `/sku-bom`).
+  - `.`: `catalogPlugin` (`catalog:sku-item` + Inspector live size/brand swap, supplier provenance, and site-built raw material breakdown card), `catalogHostPanel` (3-tab rail: `Catalog (678)`, `+ Real SKU`, and `Site-Built (16)`), `catalogScheduleView` (multi-trade CSI-coded procurement BOM with automatic site-built raw material explosion + formula-safe CSV export), and `catalogChatExtension` (`catalog-search-place`, `catalog-register-sku`, `catalog-site-built`, `catalog-bom`).
   - `./render`: Strictly editor-free Three.js `GLTFLoader` plugin.
   - `./catalog`: Strictly framework-free TypeScript SKU search, `101`-recipe validator (`85` manufactured + `16` site-built), raw material takeoff engine (`site-built-materials.ts`), Forge HTTP bridge client, and BOM engine.
   - `./agent-tools`: Pure Zod-only `PluginAgentTools` (`catalog_search_skus`, `catalog_place_sku`, `catalog_swap_sku`, `catalog_schedule_bom`, `catalog_configure_source`, `catalog_list_recipes`, `catalog_register_real_sku`, `catalog_forge_custom_item`).
@@ -28,7 +28,7 @@ I built `@kruschdev/pascal-plugin-catalog` as a standalone Pascal Editor Plugin 
 # Sync latest verified SKU + 101-recipe manifests from ../solidcraft-glb-forge
 bun run sync:manifest
 
-# Run full verification gate (tsc + 19 bun tests + 4/4 entry boundary gates + production ESM/.d.ts build)
+# Run full verification gate (tsc + 36 bun tests + 4/4 entry boundary gates + production ESM/.d.ts build)
 bun run check
 ```
 

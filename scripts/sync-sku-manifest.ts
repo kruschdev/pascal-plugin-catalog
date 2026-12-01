@@ -7,8 +7,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { validateCustomRecipeParams } from '../src/catalog/forge-client'
 import { isSafeAssetBaseUrl, isSafeHttpUrl } from '../src/catalog/search'
 import { getRecipeBuildMode } from '../src/catalog/site-built-materials'
+import { CATALOG_TRADES, type CatalogRecipeRecord, type CatalogTrade } from '../src/catalog/types'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const forgeRoot = process.env.SOLIDCRAFT_FORGE_ROOT
@@ -29,17 +31,100 @@ if (!fs.existsSync(srcRecipesJs)) {
   process.exit(1)
 }
 
-// Validate & build both manifests in memory BEFORE mutating any output files on disk
+const VALID_TRADES = new Set<string>(CATALOG_TRADES)
+
+const recipesModuleUrl = pathToFileURL(srcRecipesJs).href
+const { listRecipes } = (await import(recipesModuleUrl)) as {
+  listRecipes: () => Array<{
+    id: string
+    trade: string
+    category: string
+    codeRef: string
+    description?: string
+    defaultChordMm?: number
+    parameterSchema: Record<string, { type: 'number' | 'integer'; min: number; max: number; unit?: string }>
+    variants?: Array<{ slug: string; name: string; params: Record<string, number> }>
+  }>
+}
+const seenRecipeIds = new Set<string>()
+const recipeItems = listRecipes()
+  .map((r) => {
+    const id = String(r.id || '').trim()
+    if (!id || seenRecipeIds.has(id.toLowerCase())) {
+      throw new Error(`Invalid or duplicate recipe id "${id}" in ${srcRecipesJs}`)
+    }
+    seenRecipeIds.add(id.toLowerCase())
+    const trade = String(r.trade || '').trim()
+    if (!VALID_TRADES.has(trade)) {
+      throw new Error(`Recipe "${id}" has invalid trade "${trade}"`)
+    }
+    const v0 = Array.isArray(r.variants) && r.variants[0] ? r.variants[0] : null
+    const fallbackParams: Record<string, number> = {}
+    for (const [k, spec] of Object.entries(r.parameterSchema || {})) {
+      if (
+        typeof spec.min !== 'number' ||
+        !Number.isFinite(spec.min) ||
+        typeof spec.max !== 'number' ||
+        !Number.isFinite(spec.max) ||
+        spec.min > spec.max
+      ) {
+        throw new Error(`Recipe "${id}" parameter "${k}" has invalid [min, max] bounds`)
+      }
+      const mid = (spec.min + spec.max) / 2
+      fallbackParams[k] = spec.type === 'integer' ? Math.round(mid) : Number(mid.toFixed(1))
+    }
+    const defaultChordMm =
+      typeof r.defaultChordMm === 'number' && Number.isFinite(r.defaultChordMm) && r.defaultChordMm > 0
+        ? r.defaultChordMm
+        : 0.6
+    const candidate: CatalogRecipeRecord = {
+      id,
+      trade: trade as CatalogTrade,
+      buildMode: getRecipeBuildMode(id),
+      category: String(r.category || '').trim() || id,
+      codeRef: String(r.codeRef || '').trim(),
+      description: r.description || v0?.name || id,
+      defaultChordMm,
+      parameterSchema: r.parameterSchema,
+      defaultName: v0?.name || id,
+      defaultParams: { ...fallbackParams, ...(v0?.params ?? {}) },
+    }
+    const paramCheck = validateCustomRecipeParams(candidate, candidate.defaultParams)
+    if (!paramCheck.ok) {
+      throw new Error(`Recipe "${id}" has invalid defaultParams: ${paramCheck.error}`)
+    }
+    return candidate
+  })
+  .sort((a, b) => a.id.localeCompare(b.id))
+
+// Validate & build SKU manifest in memory BEFORE mutating any output files on disk
 const raw = JSON.parse(fs.readFileSync(srcCatalog, 'utf8'))
 const seenSkus = new Set<string>()
+const seenSlugs = new Set<string>()
 const verified = (raw.items || [])
   .filter((it: { verified?: boolean }) => it.verified === true)
   .map((it: Record<string, unknown>) => {
     const sku = String(it.sku || '').trim()
-    if (!sku || seenSkus.has(sku.toLowerCase())) {
-      throw new Error(`Invalid or duplicate SKU "${sku}" in ${srcCatalog}`)
+    const skuLower = sku.toLowerCase()
+    if (!sku || seenSkus.has(skuLower) || seenSlugs.has(skuLower)) {
+      throw new Error(`Invalid or colliding SKU "${sku}" in ${srcCatalog}`)
     }
-    seenSkus.add(sku.toLowerCase())
+    const slug = String(it.slug || '').trim()
+    const slugLower = slug.toLowerCase()
+    if (!slug || /\s/.test(slug) || slugLower === skuLower || seenSlugs.has(slugLower) || seenSkus.has(slugLower)) {
+      throw new Error(`Invalid or duplicate slug "${slug}" for SKU "${sku}" in ${srcCatalog}`)
+    }
+    seenSkus.add(skuLower)
+    seenSlugs.add(slugLower)
+
+    const trade = String(it.trade || '').trim()
+    if (!VALID_TRADES.has(trade)) {
+      throw new Error(`SKU "${sku}" has invalid trade "${trade}"`)
+    }
+    const recipeId = String(it.recipeId || '').trim()
+    if (!recipeId || !seenRecipeIds.has(recipeId.toLowerCase())) {
+      throw new Error(`SKU "${sku}" references unknown recipeId "${recipeId}"`)
+    }
     if (
       !Array.isArray(it.dimensionsMm) ||
       it.dimensionsMm.length !== 3 ||
@@ -49,6 +134,12 @@ const verified = (raw.items || [])
     }
     if (typeof it.estUnitPriceUsd !== 'number' || !Number.isFinite(it.estUnitPriceUsd) || it.estUnitPriceUsd < 0) {
       throw new Error(`SKU "${sku}" has invalid estUnitPriceUsd (${String(it.estUnitPriceUsd)})`)
+    }
+    if (typeof it.glbBytes !== 'number' || !Number.isFinite(it.glbBytes) || it.glbBytes <= 0) {
+      throw new Error(`SKU "${sku}" has invalid glbBytes (${String(it.glbBytes)})`)
+    }
+    if (typeof it.triangles !== 'number' || !Number.isFinite(it.triangles) || it.triangles <= 0) {
+      throw new Error(`SKU "${sku}" has invalid triangles (${String(it.triangles)})`)
     }
     const modelPath = String(it.modelPath ?? '').trim()
     if (!modelPath || !isSafeAssetBaseUrl(modelPath) || modelPath.startsWith('http://') || modelPath.startsWith('https://')) {
@@ -60,12 +151,12 @@ const verified = (raw.items || [])
     }
     return {
       sku,
-      slug: it.slug,
+      slug,
       manufacturer: it.manufacturer,
       series: it.series,
       name: it.name,
-      trade: it.trade,
-      recipeId: it.recipeId,
+      trade,
+      recipeId,
       category: it.category,
       retailCategory: it.retailCategory,
       retailChannel: it.retailChannel,
@@ -83,42 +174,6 @@ const verified = (raw.items || [])
     }
   })
   .sort((a: { sku: string }, b: { sku: string }) => a.sku.localeCompare(b.sku))
-
-const recipesModuleUrl = pathToFileURL(srcRecipesJs).href
-const { listRecipes } = (await import(recipesModuleUrl)) as {
-  listRecipes: () => Array<{
-    id: string
-    trade: string
-    category: string
-    codeRef: string
-    description?: string
-    defaultChordMm?: number
-    parameterSchema: Record<string, { type: string; min: number; max: number; unit?: string }>
-    variants?: Array<{ slug: string; name: string; params: Record<string, number> }>
-  }>
-}
-const recipeItems = listRecipes()
-  .map((r) => {
-    const v0 = Array.isArray(r.variants) && r.variants[0] ? r.variants[0] : null
-    const fallbackParams: Record<string, number> = {}
-    for (const [k, spec] of Object.entries(r.parameterSchema || {})) {
-      const mid = (spec.min + spec.max) / 2
-      fallbackParams[k] = spec.type === 'integer' ? Math.round(mid) : Number(mid.toFixed(1))
-    }
-    return {
-      id: r.id,
-      trade: r.trade,
-      buildMode: getRecipeBuildMode(r.id),
-      category: r.category,
-      codeRef: r.codeRef,
-      description: r.description || v0?.name || r.id,
-      defaultChordMm: r.defaultChordMm ?? 0.6,
-      parameterSchema: r.parameterSchema,
-      defaultName: v0?.name || r.id,
-      defaultParams: { ...fallbackParams, ...(v0?.params ?? {}) },
-    }
-  })
-  .sort((a, b) => a.id.localeCompare(b.id))
 
 const payload = {
   version: 1,

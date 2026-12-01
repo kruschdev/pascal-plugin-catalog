@@ -95,7 +95,9 @@ export function computeSiteBuiltMaterials(
 ): SiteBuiltMaterialTakeoff {
   const mult = Number.isFinite(assemblyQty) && assemblyQty > 0 ? Math.round(assemblyQty) : 1
   const p = (k: string, fallback: number) =>
-    typeof params[k] === 'number' && Number.isFinite(params[k]) ? params[k] : fallback
+    Object.hasOwn(params, k) && typeof params[k] === 'number' && Number.isFinite(params[k]) && params[k] > 0
+      ? params[k]
+      : fallback
 
   const lines: SiteBuiltMaterialLine[] = []
   const id = String(recipeId || '').trim().toLowerCase()
@@ -112,7 +114,8 @@ export function computeSiteBuiltMaterials(
     const purlins = Math.max(6, Math.ceil(dFt * 1.25))
     const postLen = hFt > 8.5 ? 10 : 8
     const beamLen = wFt > 12 ? 16 : 12
-    const rafterLen = dFt > 10 ? 12 : 10
+    const rafterLen = dFt > 14 ? 16 : dFt > 12 ? 14 : dFt > 10 ? 12 : 10
+    const rafterPrice = rafterLen === 16 ? 56 : rafterLen === 14 ? 48 : rafterLen === 12 ? 41 : 34
 
     lines.push(
       makeLine({
@@ -155,7 +158,7 @@ export function computeSiteBuiltMaterials(
         nominalCallout: `2x8x${rafterLen}'`,
         unitOfMeasure: 'ea',
         quantity: rafters * mult,
-        unitPriceUsd: rafterLen === 12 ? 41 : 34,
+        unitPriceUsd: rafterPrice,
       }),
       makeLine({
         sku: `WRC-2X2-${beamLen}`,
@@ -238,7 +241,7 @@ export function computeSiteBuiltMaterials(
         retailChannel: 'Pro Lumber Yard / Supply House',
         nominalCallout: '1x6x12\'',
         unitOfMeasure: 'ea',
-        quantity: Math.max(1, Math.ceil(boards * (wFt / 12))) * mult,
+        quantity: Math.max(1, Math.ceil((boards * wFt * mult) / 12)),
         unitPriceUsd: 34,
       }),
       makeLine({
@@ -252,7 +255,7 @@ export function computeSiteBuiltMaterials(
         retailChannel: 'Pro Lumber Yard / Supply House',
         nominalCallout: `${joistLabel}x${joistLen}'`,
         unitOfMeasure: 'ea',
-        quantity: (joists + Math.max(2, Math.ceil((wFt * 2) / joistLen))) * mult,
+        quantity: joists * mult + Math.max(2, Math.ceil((wFt * 2 * mult) / joistLen)),
         unitPriceUsd: joistLen === 12 ? round2(joistPrice * 1.2) : joistPrice,
       }),
       makeLine({
@@ -280,7 +283,7 @@ export function computeSiteBuiltMaterials(
         retailChannel: 'Pro Lumber Yard / Supply House',
         nominalCallout: '50 sq ft box',
         unitOfMeasure: 'box',
-        quantity: Math.max(1, Math.ceil((wFt * dFt) / 50)) * mult,
+        quantity: Math.max(1, Math.ceil((wFt * dFt * mult) / 50)),
         unitPriceUsd: 42,
       }),
     )
@@ -332,7 +335,7 @@ export function computeSiteBuiltMaterials(
         retailChannel: 'Pro Lumber Yard / Supply House',
         nominalCallout: `${balusterIn}" 10-pk`,
         unitOfMeasure: 'pack',
-        quantity: Math.ceil(balusters / 10) * mult,
+        quantity: Math.max(1, Math.ceil((balusters * mult) / 10)),
         unitPriceUsd: balusterIn === 38 ? 31 : 26,
       }),
     )
@@ -413,7 +416,7 @@ export function computeSiteBuiltMaterials(
     const studLenFt = hFt <= 8.05 ? 8 : hFt <= 9.05 ? 9 : hFt <= 10.05 ? 10 : 12
     const baseStudPrice = studNominal === '2X4' ? 4.25 : studNominal === '2X6' ? 7.85 : 11.4
     const lenFactor = studLenFt / 8
-    const plates = Math.max(1, Math.ceil((wFt * 3) / studLenFt))
+    const platesPooled = Math.max(1, Math.ceil((wFt * 3 * mult) / studLenFt))
     lines.push(
       makeLine({
         sku: `KD-SPF-${studNominal}-${studLenFt}`,
@@ -426,7 +429,7 @@ export function computeSiteBuiltMaterials(
         retailChannel: 'Pro Lumber Yard / Supply House',
         nominalCallout: `${studNominal.toLowerCase()}x${studLenFt}'`,
         unitOfMeasure: 'ea',
-        quantity: (studs + plates) * mult,
+        quantity: studs * mult + platesPooled,
         unitPriceUsd: round2(baseStudPrice * lenFactor),
       }),
       makeLine({
@@ -699,7 +702,7 @@ export function computeSiteBuiltMaterials(
       const xpsIn = xpsT <= 32 ? 1 : xpsT <= 58 ? 2 : 3
       const xpsR = xpsIn * 5
       const xpsPrice = xpsIn === 1 ? 26 : xpsIn === 2 ? 44 : 64
-      const sheets = Math.max(1, Math.ceil(areaSqFt / 32))
+      const sheets = Math.max(1, Math.ceil((areaSqFt * mult) / 32))
       const furringStrips = Math.max(2, Math.ceil(wFt / 1.333) + 1)
       lines.push(
         makeLine({
@@ -713,7 +716,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Building Supply House',
           nominalCallout: `${xpsIn}" x 4x8 R-${xpsR}`,
           unitOfMeasure: 'sheet',
-          quantity: sheets * mult,
+          quantity: sheets,
           unitPriceUsd: xpsPrice,
         }),
         makeLine({
@@ -741,7 +744,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Building Supply House',
           nominalCallout: '90\' Roll',
           unitOfMeasure: 'roll',
-          quantity: mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / 200)),
           unitPriceUsd: 34,
         }),
         makeLine({
@@ -755,7 +758,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Pro Lumber Yard / Supply House',
           nominalCallout: '#10x4" 100-pk',
           unitOfMeasure: 'box',
-          quantity: mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / 150)),
           unitPriceUsd: 24,
         }),
       )
@@ -765,8 +768,8 @@ export function computeSiteBuiltMaterials(
       const joistNominal = joistH <= 155 ? '2X6' : joistH <= 210 ? '2X8' : '2X10'
       const joistPrice = joistNominal === '2X6' ? 9.25 : joistNominal === '2X8' ? 13.5 : 18.75
       const joists = Math.max(2, Math.ceil(wFt / 1.333) + 1)
-      const sheets = Math.max(1, Math.ceil(areaSqFt / 32))
-      const bags = Math.max(1, Math.ceil((areaSqFt * (blownIn / 14)) / 24))
+      const sheets = Math.max(1, Math.ceil((areaSqFt * mult) / 32))
+      const bags = Math.max(1, Math.ceil((areaSqFt * (blownIn / 14) * mult) / 24))
       lines.push(
         makeLine({
           sku: 'GRF-CELL-R49-BAG',
@@ -779,7 +782,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Insulation Supply House',
           nominalCallout: '25 lb Bag',
           unitOfMeasure: 'bag',
-          quantity: bags * mult,
+          quantity: bags,
           unitPriceUsd: 17.5,
         }),
         makeLine({
@@ -821,12 +824,12 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Drywall Supply House',
           nominalCallout: '5/8" x 4x8',
           unitOfMeasure: 'sheet',
-          quantity: sheets * mult,
+          quantity: sheets,
           unitPriceUsd: 16.5,
         }),
       )
     } else if (id === 'surfaces-drywall-finish-stack') {
-      const sheets = Math.max(1, Math.ceil(areaSqFt / 32))
+      const sheets = Math.max(1, Math.ceil((areaSqFt * mult) / 32))
       lines.push(
         makeLine({
           sku: 'USG-SHEETROCK-58X',
@@ -839,7 +842,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Drywall Supply House',
           nominalCallout: '5/8" x 4x8',
           unitOfMeasure: 'sheet',
-          quantity: sheets * mult,
+          quantity: sheets,
           unitPriceUsd: 16.5,
         }),
         makeLine({
@@ -853,7 +856,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Drywall Supply House',
           nominalCallout: '4.5 Gal Pail',
           unitOfMeasure: 'pail',
-          quantity: Math.max(1, Math.ceil(areaSqFt / 400)) * mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / 400)),
           unitPriceUsd: 21.5,
         }),
         makeLine({
@@ -867,7 +870,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Drywall Supply House',
           nominalCallout: '250\' Roll',
           unitOfMeasure: 'roll',
-          quantity: mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / 500)),
           unitPriceUsd: 4.95,
         }),
       )
@@ -887,12 +890,12 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Insulation Supply House',
           nominalCallout: is2x6Batt ? 'R-23 Bag' : 'R-15 Bag',
           unitOfMeasure: 'bag',
-          quantity: Math.max(1, Math.ceil(areaSqFt / battCoverage)) * mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / battCoverage)),
           unitPriceUsd: is2x6Batt ? 64 : 58,
         }),
       )
     } else if (id === 'surfaces-wall-cutaway') {
-      const sheets = Math.max(1, Math.ceil(areaSqFt / 32))
+      const sheets = Math.max(1, Math.ceil((areaSqFt * mult) / 32))
       const battCoverage = is2x6Batt ? 39.8 : 59.7
       lines.push(
         makeLine({
@@ -906,7 +909,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Drywall Supply House',
           nominalCallout: '5/8" x 4x8',
           unitOfMeasure: 'sheet',
-          quantity: sheets * mult,
+          quantity: sheets,
           unitPriceUsd: 16.5,
         }),
         makeLine({
@@ -922,7 +925,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Insulation Supply House',
           nominalCallout: is2x6Batt ? 'R-23 Bag' : 'R-15 Bag',
           unitOfMeasure: 'bag',
-          quantity: Math.max(1, Math.ceil(areaSqFt / battCoverage)) * mult,
+          quantity: Math.max(1, Math.ceil((areaSqFt * mult) / battCoverage)),
           unitPriceUsd: is2x6Batt ? 64 : 58,
         }),
         makeLine({
@@ -936,7 +939,7 @@ export function computeSiteBuiltMaterials(
           retailChannel: 'Pro Lumber Yard / Supply House',
           nominalCallout: '7/16" x 4x8',
           unitOfMeasure: 'sheet',
-          quantity: sheets * mult,
+          quantity: sheets,
           unitPriceUsd: 33,
         }),
       )

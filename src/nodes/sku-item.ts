@@ -39,6 +39,7 @@ import {
   getRecipeById,
   getSkuByCode,
   isSafeAssetBaseUrl,
+  isSafeBridgeUrl,
   isSafeHttpUrl,
   resolveSkuBoundsMeters,
   resolveSkuModelUrl,
@@ -100,18 +101,11 @@ function getGlbLoader(): GLTFLoader {
   return lazyGlbLoader
 }
 
-function disposeMaterial(mat: Material): void {
-  const record = mat as unknown as Record<string, unknown>
-  for (const key of MATERIAL_TEXTURE_KEYS) {
-    const tex = record[key] as Texture | null | undefined
-    if (tex && typeof tex.dispose === 'function') {
-      tex.dispose()
-    }
-  }
-  mat.dispose()
-}
+const MANAGED_CLONED_TEXTURES = new WeakSet<Texture>()
 
 function disposeThreeSubtree(root: Object3D): void {
+  const rawTextures = new Set<Texture>()
+  const materials = new Set<Material>()
   root.traverse((obj) => {
     const candidate = obj as unknown as {
       geometry?: { dispose?: () => void }
@@ -123,16 +117,31 @@ function disposeThreeSubtree(root: Object3D): void {
     if (candidate.material) {
       const mats = Array.isArray(candidate.material) ? candidate.material : [candidate.material]
       for (const mat of mats) {
-        if (mat) disposeMaterial(mat)
+        if (!mat) continue
+        materials.add(mat)
+        const record = mat as unknown as Record<string, unknown>
+        for (const key of MATERIAL_TEXTURE_KEYS) {
+          const tex = record[key] as Texture | null | undefined
+          if (tex && typeof tex.dispose === 'function' && !MANAGED_CLONED_TEXTURES.has(tex)) {
+            rawTextures.add(tex)
+          }
+        }
       }
     }
   })
+  for (const mat of materials) {
+    mat.dispose()
+  }
+  for (const tex of rawTextures) {
+    tex.dispose()
+  }
 }
 
 function cloneMaterialWithTextures(
   mat: Material,
   matMap: Map<Material, Material>,
   texMap: Map<Texture, Texture>,
+  texOwners: Map<Texture, Set<Material>>,
 ): Material {
   const existing = matMap.get(mat)
   if (existing) return existing
@@ -140,6 +149,7 @@ function cloneMaterialWithTextures(
   matMap.set(mat, cloned)
   const src = mat as unknown as Record<string, unknown>
   const dst = cloned as unknown as Record<string, unknown>
+  const ownedTextures = new Set<Texture>()
   for (const key of MATERIAL_TEXTURE_KEYS) {
     const tex = src[key] as Texture | null | undefined
     if (tex && typeof tex.clone === 'function') {
@@ -147,18 +157,43 @@ function cloneMaterialWithTextures(
       if (!clonedTex) {
         clonedTex = tex.clone()
         clonedTex.needsUpdate = true
+        MANAGED_CLONED_TEXTURES.add(clonedTex)
         texMap.set(tex, clonedTex)
       }
       dst[key] = clonedTex
+      ownedTextures.add(clonedTex)
+      let owners = texOwners.get(clonedTex)
+      if (!owners) {
+        owners = new Set<Material>()
+        texOwners.set(clonedTex, owners)
+      }
+      owners.add(cloned)
     }
+  }
+  if (ownedTextures.size > 0) {
+    const onDispose = () => {
+      cloned.removeEventListener('dispose', onDispose)
+      for (const clonedTex of ownedTextures) {
+        const owners = texOwners.get(clonedTex)
+        if (owners) {
+          owners.delete(cloned)
+          if (owners.size === 0) {
+            texOwners.delete(clonedTex)
+            clonedTex.dispose()
+          }
+        }
+      }
+    }
+    cloned.addEventListener('dispose', onDispose)
   }
   return cloned
 }
 
-function cloneIsolatedTemplate(template: Group): Group {
+export function cloneIsolatedTemplate(template: Group): Group {
   const clone = template.clone(true)
   const matMap = new Map<Material, Material>()
   const texMap = new Map<Texture, Texture>()
+  const texOwners = new Map<Texture, Set<Material>>()
   clone.traverse((obj) => {
     const candidate = obj as unknown as {
       geometry?: { clone?: () => unknown }
@@ -168,9 +203,11 @@ function cloneIsolatedTemplate(template: Group): Group {
       candidate.geometry = candidate.geometry.clone() as { clone?: () => unknown }
     }
     if (Array.isArray(candidate.material)) {
-      candidate.material = candidate.material.map((m) => (m ? cloneMaterialWithTextures(m, matMap, texMap) : m))
+      candidate.material = candidate.material.map((m) =>
+        m ? cloneMaterialWithTextures(m, matMap, texMap, texOwners) : m,
+      )
     } else if (candidate.material) {
-      candidate.material = cloneMaterialWithTextures(candidate.material, matMap, texMap)
+      candidate.material = cloneMaterialWithTextures(candidate.material, matMap, texMap, texOwners)
     }
   })
   return clone
@@ -220,10 +257,10 @@ export function configureCatalogAssetResolver(patch: Partial<CatalogAssetResolve
 
   let nextForgeBridgeUrl = resolverConfig.forgeBridgeUrl
   if (patch.forgeBridgeUrl !== undefined) {
-    const trimmed = String(patch.forgeBridgeUrl ?? '').trim()
+    const trimmed = String(patch.forgeBridgeUrl ?? '').trim().replace(/\/+$/, '')
     if (!trimmed) {
       nextForgeBridgeUrl = undefined
-    } else if (isSafeHttpUrl(trimmed)) {
+    } else if (isSafeBridgeUrl(trimmed)) {
       nextForgeBridgeUrl = trimmed
     }
   }
@@ -332,7 +369,7 @@ function safeNum(v: unknown, fallback = 0): number {
 export const CatalogSkuItemNode = BaseNode.extend({
   id: objectId('catsku'),
   type: nodeType('catalog:sku-item'),
-  sku: z.string().min(3).default('AND-400-TW3050'),
+  sku: z.string().trim().min(3).default('AND-400-TW3050'),
   position: z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]).default([0, 0, 0]),
   rotation: z.number().finite().default(0),
   quantity: z.number().int().min(1).max(500).default(1),
@@ -356,20 +393,35 @@ export const CatalogSkuItemNode = BaseNode.extend({
 export type CatalogSkuItemNode = z.infer<typeof CatalogSkuItemNode>
 
 export function getCatalogSkuItemPorts(node: CatalogSkuItemNode): NodePort[] {
+  const rec = getSkuByCode(node.sku)
+  const customRecipe = !rec && node.customRecipeId ? getRecipeById(node.customRecipeId) : undefined
+  const rawTrade = rec?.trade ?? node.customTrade ?? customRecipe?.trade
+  const recipeId = (rec?.recipeId ?? node.customRecipeId ?? customRecipe?.id ?? '').trim().toLowerCase()
+  const activeTrade =
+    rawTrade === 'plumbing' || rawTrade === 'hvac' || rawTrade === 'electrical'
+      ? rawTrade
+      : recipeId.startsWith('electrical-')
+        ? 'electrical'
+        : /^fixture-(?:water-heater|toilet-|kitchen-sink|alcove-bathtub|walkin-shower)|^cabinet-(?:vanity-sink|sink-base)/.test(
+              recipeId,
+            )
+          ? 'plumbing'
+          : null
+  if (!activeTrade) return []
+
   const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
   return [
     {
       id: 'base-center',
       position: [safeNum(pos[0]), safeNum(pos[1]), safeNum(pos[2])],
       direction: [0, 1, 0],
-      diameter: 0.05,
+      diameter: 2,
+      system: activeTrade,
     },
   ]
 }
 
 function resolveNodeBoundsMeters(node: CatalogSkuItemNode): readonly [number, number, number] {
-  const rec = getSkuByCode(node.sku)
-  if (rec) return resolveSkuBoundsMeters(rec)
   if (
     Array.isArray(node.customDimensionsMm) &&
     node.customDimensionsMm.length === 3 &&
@@ -382,12 +434,14 @@ function resolveNodeBoundsMeters(node: CatalogSkuItemNode): readonly [number, nu
       Math.max(0.02, Number((dMm / 1000).toFixed(4))),
     ]
   }
+  const rec = getSkuByCode(node.sku)
+  if (rec) return resolveSkuBoundsMeters(rec)
   return [0.6, 0.6, 0.6] as const
 }
 
 /**
- * Build a grounded (`y = 0`), dimension-accurate Three.js Group for any real-world SKU
- * or custom parametric SolidCraft item.
+ * Build a grounded (`y = 0`), local-space (`[0, 0, 0]`), dimension-accurate Three.js Group
+ * for any real-world SKU or custom parametric SolidCraft item.
  *
  * Hierarchy: `root -> container (sku-container:<sku>) -> (sku-proxy-envelope | sku-brep:<sku>)`.
  * Immediately renders an architectural placeholder shell matching exact `dimensionsMm`, and
@@ -405,16 +459,14 @@ export function buildCatalogSkuItemGeometry(
 
   const root = new Group()
   root.name = `catalog-sku:${node.sku}`
-  const posArr = Array.isArray(node.position) ? node.position : [0, 0, 0]
-  const px = safeNum(posArr[0])
-  const py = safeNum(posArr[1])
-  const pz = safeNum(posArr[2])
-  root.position.set(px, py, pz)
-  root.rotation.y = safeNum(node.rotation)
-  const effectiveBaseUrl =
+  // Keep `root` strictly in local space [0, 0, 0] with 0 rotation:
+  // Pascal's GeometrySystem / ParametricNodeRenderer applies `node.position` and `node.rotation` on the outer host group.
+
+  const hasNodeBaseOverride =
     typeof node.assetBaseUrlOverride === 'string' && isSafeAssetBaseUrl(node.assetBaseUrlOverride)
-      ? sanitizeAssetBaseUrl(node.assetBaseUrlOverride)
-      : resolverConfig.assetBaseUrl
+  const effectiveBaseUrl = hasNodeBaseOverride
+    ? sanitizeAssetBaseUrl(node.assetBaseUrlOverride)
+    : resolverConfig.assetBaseUrl
 
   const directCustomUrl =
     typeof node.customModelUrl === 'string' && isSafeAssetBaseUrl(node.customModelUrl)
@@ -426,6 +478,7 @@ export function buildCatalogSkuItemGeometry(
     (rec
       ? resolveSkuModelUrl(rec, {
           assetBaseUrl: effectiveBaseUrl,
+          ...(hasNodeBaseOverride ? {} : { forgeBridgeUrl: resolverConfig.forgeBridgeUrl }),
         })
       : null)
 
@@ -442,7 +495,7 @@ export function buildCatalogSkuItemGeometry(
   root.userData = { ...metadataPayload }
 
   // Inner container survives Pascal GeometrySystem child-reparenting (`for (const child of [...built.children]) group.add(child)`)
-  // Keep position/rotation on `root` (Pascal's host group already applies node.position/rotation) and mirror userData on `container`.
+  // and mirrors userData in local coordinates.
   const container = new Group()
   container.name = `sku-container:${node.sku}`
   container.userData = { ...metadataPayload }
@@ -561,6 +614,7 @@ export const catalogSkuItemRenderDefinition: NodeDefinition<typeof CatalogSkuIte
   schemaVersion: 1,
   schema: CatalogSkuItemNode,
   category: 'furnish',
+  snapProfile: 'item',
   defaults: () => ({
     object: 'node',
     parentId: null,
@@ -584,10 +638,13 @@ export const catalogSkuItemRenderDefinition: NodeDefinition<typeof CatalogSkuIte
   },
   geometry: buildCatalogSkuItemGeometry,
   geometryKey: (n) => {
-    const safeOverride =
+    const rec = getSkuByCode(n.sku)
+    const hasNodeBaseOverride =
       typeof n.assetBaseUrlOverride === 'string' && isSafeAssetBaseUrl(n.assetBaseUrlOverride)
-        ? sanitizeAssetBaseUrl(n.assetBaseUrlOverride)
-        : resolverConfig.assetBaseUrl
+    const safeOverride = hasNodeBaseOverride
+      ? sanitizeAssetBaseUrl(n.assetBaseUrlOverride)
+      : resolverConfig.assetBaseUrl
+    const effectiveBridge = hasNodeBaseOverride ? '' : (resolverConfig.forgeBridgeUrl ?? '')
     const safeCustomModelUrl =
       typeof n.customModelUrl === 'string' && isSafeAssetBaseUrl(n.customModelUrl)
         ? n.customModelUrl.trim()
@@ -596,12 +653,15 @@ export const catalogSkuItemRenderDefinition: NodeDefinition<typeof CatalogSkuIte
     // so moving/rotating an item never tears down or re-clones the hydrated .glb mesh.
     return JSON.stringify([
       n.sku,
+      rec?.modelPath ?? '',
+      rec?.dimensionsMm ?? null,
       safeCustomModelUrl,
       n.customDimensionsMm ?? null,
       n.customTrade ?? '',
       n.customRecipeId ?? '',
       n.customBuildMode ?? '',
       safeOverride,
+      effectiveBridge,
     ])
   },
   ports: getCatalogSkuItemPorts,

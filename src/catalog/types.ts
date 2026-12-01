@@ -195,6 +195,7 @@ export interface CatalogSceneNodeLike {
   readonly type: string
   readonly name?: string
   readonly parentId?: string | null
+  readonly metadata?: Readonly<Record<string, unknown>>
   readonly sku?: string
   readonly quantity?: number
   readonly roomName?: string

@@ -17,10 +17,19 @@ import {
 import { fmtUsd } from './format'
 import { useCatalogUi } from './store'
 
-export default function CatalogScheduleView() {
-  const nodes = useScene((s) => s.nodes) as unknown as Readonly<Record<string, CatalogSceneNodeLike>>
-  const markupPct = useCatalogUi((s) => s.markupPct)
-  const salesTaxPct = useCatalogUi((s) => s.salesTaxPct)
+export interface CatalogScheduleViewProps {
+  readonly nodesOverride?: Readonly<Record<string, CatalogSceneNodeLike>>
+  readonly markupPctOverride?: number
+  readonly salesTaxPctOverride?: number
+}
+
+export default function CatalogScheduleView(props: CatalogScheduleViewProps = {}) {
+  const storeNodes = useScene((s) => s.nodes) as unknown as Readonly<Record<string, CatalogSceneNodeLike>>
+  const storeMarkupPct = useCatalogUi((s) => s.markupPct)
+  const storeSalesTaxPct = useCatalogUi((s) => s.salesTaxPct)
+  const nodes = props?.nodesOverride ?? storeNodes
+  const markupPct = props?.markupPctOverride ?? storeMarkupPct
+  const salesTaxPct = props?.salesTaxPctOverride ?? storeSalesTaxPct
   const setMarkupPct = useCatalogUi((s) => s.setMarkupPct)
   const setSalesTaxPct = useCatalogUi((s) => s.setSalesTaxPct)
 
@@ -93,11 +102,38 @@ export default function CatalogScheduleView() {
         </div>
       </div>
 
+      {bom.unknownNodeIds.length > 0 && (
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 7,
+            background: 'rgba(251,191,36,0.14)',
+            border: '1px solid rgba(251,191,36,0.45)',
+            fontSize: 12,
+          }}
+        >
+          <strong>Warning:</strong> {bom.unknownNodeIds.length} placed item(s) could not be resolved to a valid SKU or
+          site-built takeoff and were omitted ({bom.unknownNodeIds.join(', ')}).
+        </div>
+      )}
+
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
         <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
           <div style={{ fontSize: 11, opacity: 0.7 }}>Materials Subtotal</div>
           <div style={{ fontSize: 20, fontWeight: 700 }}>{fmtUsd(bom.materialSubtotalUsd)}</div>
         </div>
+        {bom.markupPct > 0 && (
+          <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
+            <div style={{ fontSize: 11, opacity: 0.7 }}>Markup ({bom.markupPct}%)</div>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>{fmtUsd(bom.markupUsd)}</div>
+          </div>
+        )}
+        {bom.salesTaxPct > 0 && (
+          <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
+            <div style={{ fontSize: 11, opacity: 0.7 }}>Sales Tax ({bom.salesTaxPct}%)</div>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>{fmtUsd(bom.salesTaxUsd)}</div>
+          </div>
+        )}
         <div style={{ padding: 12, borderRadius: 8, border: '1px solid rgba(255,255,255,0.14)' }}>
           <div style={{ fontSize: 11, opacity: 0.7 }}>Grand Total (incl. Markup &amp; Tax)</div>
           <div style={{ fontSize: 20, fontWeight: 700, color: '#4ade80' }}>{fmtUsd(bom.grandTotalUsd)}</div>

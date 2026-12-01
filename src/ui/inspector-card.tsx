@@ -17,6 +17,7 @@ import {
   getSkuByCode,
   getSwapCandidates,
   isSafeHttpUrl,
+  sanitizeRecipeParams,
   TRADE_COLORS,
   TRADE_LABELS,
 } from '../catalog'
@@ -41,12 +42,7 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
   )
   const siteBuiltTakeoff = useMemo(() => {
     if (!isSiteBuilt || !customRecipe) return null
-    const mergedParams: Record<string, number> = { ...customRecipe.defaultParams }
-    if (raw?.customParams && typeof raw.customParams === 'object') {
-      for (const [k, v] of Object.entries(raw.customParams)) {
-        if (typeof v === 'number' && Number.isFinite(v)) mergedParams[k] = v
-      }
-    }
+    const mergedParams = sanitizeRecipeParams(customRecipe, raw?.customParams)
     const safeQty =
       typeof raw?.quantity === 'number' && Number.isFinite(raw.quantity) && raw.quantity > 0
         ? Math.max(1, Math.round(raw.quantity))
@@ -84,8 +80,21 @@ export default function CatalogInspectorCard({ node }: { node?: AnyNode }) {
 
   const safeRecSpecUrl = rec?.specUrl && isSafeHttpUrl(rec.specUrl) ? rec.specUrl.trim() : null
   const safeCustomSpecUrl = raw.customSpecUrl && isSafeHttpUrl(raw.customSpecUrl) ? raw.customSpecUrl.trim() : null
-  const recDims = Array.isArray(rec?.dimensionsMm) && rec.dimensionsMm.length === 3 ? rec.dimensionsMm.join('×') : 'N/A'
-  const recGlbKb = rec && Number.isFinite(rec.glbBytes) ? `${(rec.glbBytes / 1024).toFixed(1)} KB` : 'On-demand'
+  const validCustomDims =
+    Array.isArray(raw.customDimensionsMm) &&
+    raw.customDimensionsMm.length === 3 &&
+    raw.customDimensionsMm.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0)
+      ? raw.customDimensionsMm
+      : null
+  const recDims = validCustomDims
+    ? validCustomDims.join('×')
+    : Array.isArray(rec?.dimensionsMm) && rec.dimensionsMm.length === 3
+      ? rec.dimensionsMm.join('×')
+      : 'N/A'
+  const recGlbKb =
+    rec && Number.isFinite(rec.glbBytes) && rec.glbBytes > 0
+      ? `${(rec.glbBytes / 1024).toFixed(1)} KB`
+      : 'On-demand'
   const recTris = rec && Number.isFinite(rec.triangles) && rec.triangles > 0 ? `${rec.triangles} tris` : 'Verified B-Rep'
   const hasPriceOverride =
     typeof raw.unitPriceOverrideUsd === 'number' &&
