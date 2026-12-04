@@ -3,6 +3,12 @@
  * Strictly framework-free pure TypeScript.
  */
 
+import {
+  type BomCostScope,
+  type BomTradeId,
+  type PascalBomFragment,
+  createBomLine,
+} from '@kruschdev/pascal-mep-kernel/bom'
 import { getRecipeById, sanitizeRecipeParams } from './forge-client'
 import { getSkuByCode } from './search'
 import { computeSiteBuiltMaterials, getRecipeBuildMode } from './site-built-materials'
@@ -360,4 +366,109 @@ export function formatCatalogBomCsv(bom: CatalogBomResult): string {
   )
 
   return `${rows.join('\n')}\n`
+}
+
+function inferCatalogDedupeKey(line: CatalogBomLine): string | undefined {
+  const csi = line.csiDivision.replace(/\s+/g, '')
+  const accessoryCategoryRe =
+    /\b(?:faucets?|strainers?|grids?|disposals?|holders?|seats?|brushes|supply\s*lines?|wax\s*rings?|flanges?|accessories)\b/i
+  if (accessoryCategoryRe.test(line.retailCategory)) {
+    return undefined
+  }
+  const primaryText = `${line.name} ${line.nominalCallout}`
+    .toLowerCase()
+    .replace(/\bintegral\s+(?:tile\s+)?flange\b/g, '')
+    .replace(/(?:\bw\/(?=\s|$)|\b(?:with|without|w\/o|less|includes?|including|pre-?drilled\s+for)\b).*$/g, '')
+  if (/\b(?:faucet|strainer|grid|disposal|paper|tissue|holder|seat|brush|supply\s*line|wax\s*ring|flange)\b/.test(primaryText)) {
+    return undefined
+  }
+  if (
+    !/\b(?:bidet|urinal)\b/.test(primaryText) &&
+    (csi.startsWith('224113') ||
+      ((line.trade === 'plumbing' || line.trade === 'fixtures') && /\b(?:toilet|water\s*closet)\b/.test(primaryText)))
+  ) {
+    return 'fixture:water-closet'
+  }
+  if ((csi.startsWith('224116') || csi.startsWith('123530')) && /\b(?:vanity|lavatory|bathroom\s*sink)\b/.test(primaryText)) {
+    return 'fixture:lavatory'
+  }
+  if ((csi.startsWith('224116') || line.trade === 'plumbing' || line.trade === 'fixtures') && /\bkitchen\s*sink\b/.test(primaryText)) {
+    return 'fixture:kitchen-sink'
+  }
+  if (/\b(?:bathtub|soaking\s*tub|alcove\s*tub)\b/.test(primaryText)) return 'fixture:bathtub'
+  if (/\b(?:shower\s*enclosure|walk-?in\s*shower|shower\s*base)\b/.test(primaryText)) return 'fixture:shower'
+  if (
+    (csi.startsWith('262719') || /\b(?:evse|ev\s*charger|wallbox)\b/.test(primaryText)) &&
+    !/\b(?:receptacle|outlet|14-50r|6-50r)\b/.test(primaryText)
+  ) {
+    return 'device:evse'
+  }
+  return undefined
+}
+
+function mapCatalogTradeToBomTrade(trade: CatalogTrade): BomTradeId {
+  if (trade === 'lighting') return 'electrical'
+  return trade
+}
+
+/**
+ * Convert a `CatalogBomResult` into a canonical `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.x`).
+ */
+export function toCatalogPascalBom(bom: CatalogBomResult): PascalBomFragment {
+  const lines = bom.lines.map((line) => {
+    const isSiteBuiltRaw = /^SB-/i.test(line.sku) || line.series.toLowerCase().includes('site-built')
+    const costScope: BomCostScope = isSiteBuiltRaw ? 'site-built' : 'finish-sku'
+    const dedupeKey = costScope === 'finish-sku' ? inferCatalogDedupeKey(line) : undefined
+    return createBomLine({
+      sourcePlugin: 'pascal-plugin-catalog',
+      trade: mapCatalogTradeToBomTrade(line.trade),
+      category: line.retailCategory || line.trade,
+      retailCategory: line.retailCategory,
+      costScope,
+      sku: line.sku,
+      name: line.name,
+      manufacturer: line.manufacturer,
+      series: line.series,
+      nominalCallout: line.nominalCallout,
+      csiMasterFormat: line.csiDivision,
+      quantity: line.quantity,
+      unit: line.unitOfMeasure,
+      unitMaterialUsd: line.unitPriceUsd,
+      extendedMaterialUsd: line.extendedUsd,
+      nodeIds: line.nodeIds,
+      rooms: line.rooms,
+      ...(dedupeKey ? { dedupeKey } : {}),
+    })
+  })
+
+  const diagnostics =
+    bom.unknownNodeIds.length > 0
+      ? [
+          {
+            severity: 'warning' as const,
+            code: 'UNKNOWN_SKU_NODE' as const,
+            plugin: 'pascal-plugin-catalog' as const,
+            message: `${bom.unknownNodeIds.length} catalog:sku-item node(s) had unknown SKU or recipe.`,
+            nodeIds: bom.unknownNodeIds,
+          },
+        ]
+      : []
+
+  return {
+    plugin: 'pascal-plugin-catalog',
+    pluginVersion: '0.2.0',
+    laborIncluded: false,
+    lines,
+    diagnostics,
+  }
+}
+
+/**
+ * Compile placed `catalog:sku-item` nodes directly into a canonical `PascalBomFragment`.
+ * Pass markup/tax options to `mergePascalBoms()` when assembling the unified BOM.
+ */
+export function buildCatalogPascalBom(
+  nodes: Readonly<Record<string, CatalogSceneNodeLike>>,
+): PascalBomFragment {
+  return toCatalogPascalBom(buildCatalogBom(nodes))
 }
