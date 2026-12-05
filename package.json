@@ -1,6 +1,6 @@
 {
   "name": "@kruschdev/pascal-plugin-catalog",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Real-World Manufacturer & Parametric 3D B-Rep CAD Ingester + SKU Catalog plugin for Pascal Editor: 733+ verified GLB building products across 9 trades, 118 parametric B-rep recipes (102 manufactured + 16 site-built), and 133 brands with live SolidCraft forging, faceted search, SKU swapping, and CSI-coded procurement BOMs.",
   "author": "Kevin Ruschman <kruschdev@users.noreply.github.com>",
   "license": "MIT",
