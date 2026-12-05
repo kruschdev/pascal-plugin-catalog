@@ -8,6 +8,8 @@ import {
   type BomTradeId,
   type PascalBomFragment,
   createBomLine,
+  applyCallerInjectedPartsToFragment,
+  type CallerInjectedPart,
 } from '@kruschdev/pascal-mep-kernel/bom'
 import { getRecipeById, sanitizeRecipeParams } from './forge-client'
 import { getSkuByCode } from './search'
@@ -467,8 +469,16 @@ export function toCatalogPascalBom(bom: CatalogBomResult): PascalBomFragment {
  * Compile placed `catalog:sku-item` nodes directly into a canonical `PascalBomFragment`.
  * Pass markup/tax options to `mergePascalBoms()` when assembling the unified BOM.
  */
+export interface PascalBomBuildOptions {
+  readonly injectedParts?: readonly CallerInjectedPart[]
+}
+
 export function buildCatalogPascalBom(
   nodes: Readonly<Record<string, CatalogSceneNodeLike>>,
+  bomOptions: PascalBomBuildOptions = {},
 ): PascalBomFragment {
-  return toCatalogPascalBom(buildCatalogBom(nodes))
+  const fragment = toCatalogPascalBom(buildCatalogBom(nodes))
+  return Array.isArray(bomOptions.injectedParts) && bomOptions.injectedParts.length > 0
+    ? applyCallerInjectedPartsToFragment(fragment, bomOptions.injectedParts)
+    : fragment
 }
